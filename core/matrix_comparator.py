@@ -67,8 +67,13 @@ def _scan(pool, node, schema, table, cols, types, pk_cols, cuts,
     return None, str(last)
 
 
-def _vote(values_by_node):
+def _vote(values_by_node, primary=None):
     """Group nodes by chunk digest and pick a plurality.
+
+    When `primary` is given, no vote is taken: the primary's digest is the
+    reference and every node that disagrees with it is an outlier. This is
+    the semantics `--primary` documents, and the reason it is more reliable
+    than plurality voting under a replication topology.
 
     `values_by_node` contains only nodes that returned data. Returns
     (verdict, groups, outliers) where verdict is CONSISTENT / DIVERGENT /
@@ -77,6 +82,16 @@ def _vote(values_by_node):
     groups = {}
     for node, val in values_by_node.items():
         groups.setdefault(val, []).append(node)
+
+    if primary is not None and primary in values_by_node:
+        if len(groups) == 1:
+            return CONSISTENT, [sorted(values_by_node)], []
+        base_val = values_by_node[primary]
+        ordered = sorted(groups.values(),
+                         key=lambda g: (primary not in g, -len(g)))
+        outliers = [n for n, v in values_by_node.items()
+                    if n != primary and v != base_val]
+        return DIVERGENT, ordered, outliers
 
     if len(groups) == 1:
         return CONSISTENT, [sorted(groups.values(), key=len, reverse=True)[0]], []
@@ -171,7 +186,7 @@ def run_multi_node_comparison(pool, config, nodes, backend="checksum",
         t_result = _compare_one_table(
             pool, base, live_nodes, schema, table, watermark,
             max_workers, max_diff_rows, all_nodes=nodes,
-            chunk_size=chunk_size)
+            chunk_size=chunk_size, primary=primary)
         t_result["rows"] = {n: (t_result["rows"].get(n) if
                                 t_result["rows"].get(n) is not None else None)
                             for n in nodes}
@@ -250,7 +265,7 @@ def run_multi_node_comparison(pool, config, nodes, backend="checksum",
 
 def _compare_one_table(pool, base, live_nodes, schema, table, watermark,
                        max_workers, max_diff_rows, all_nodes=None,
-                       chunk_size=10000):
+                       chunk_size=10000, primary=None):
     """Build the chunk matrix for one table and reduce it to a verdict.
 
     `all_nodes` is the full requested node list; `live_nodes` is the subset
@@ -352,6 +367,11 @@ def _compare_one_table(pool, base, live_nodes, schema, table, watermark,
         entry["conclusion"] = INCONCLUSIVE
         entry["diff_details"].append("可用节点少于 2 个，无法比较")
         return entry
+    if primary is not None and primary not in ok_nodes:
+        entry["conclusion"] = INCONCLUSIVE
+        entry["diff_details"].append(
+            "基准节点 %s 未能参与本表对比，无法按基准判定" % primary)
+        return entry
 
     n_chunks = len(base_chunks)
     entry["chunks_total"] = n_chunks
@@ -366,7 +386,7 @@ def _compare_one_table(pool, base, live_nodes, schema, table, watermark,
             values[n] = (c["rows"], c["acc"])
             rows[n] = c["rows"]
 
-        verdict, groups, out = _vote(values)
+        verdict, groups, out = _vote(values, primary=primary)
         detail = {
             "chunk": i,
             "verdict": verdict,

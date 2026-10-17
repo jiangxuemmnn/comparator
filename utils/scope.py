@@ -33,6 +33,12 @@ from __future__ import annotations
 
 from fnmatch import fnmatch
 
+# Tables the tool itself owns. They grow while a check or an application
+# run is in progress, so including them in a comparison produces differences
+# that are artifacts of the tool, not of the cluster. Excluded regardless of
+# the configured scope.
+TOOL_TABLES = ("_rpo_markers", "_rpo_snapshots", "_app_db_tracking")
+
 
 def match_any(name: str, patterns) -> bool:
     """True if `name` matches any glob in `patterns` (case-insensitive).
@@ -104,7 +110,8 @@ class Scope:
 class ScopeMatcher:
     """Resolves the configured scopes into per-object allow/deny decisions."""
 
-    def __init__(self, config: dict, default_database: str = None):
+    def __init__(self, config: dict, default_database: str = None,
+                 schema_override: str = None):
         self.default_database = default_database
         self.scopes = []
         self._overrides = []
@@ -117,7 +124,8 @@ class ScopeMatcher:
         # are the fallback for a database that no scope covers.
         cmp_cfg = config.get("comparison", {}) or {}
         self._legacy = Scope({
-            "include_schemas": [cmp_cfg.get("schema") or "public"],
+            "include_schemas": [schema_override
+                                or cmp_cfg.get("schema") or "public"],
             "exclude_tables": _as_list(cmp_cfg.get("exclude_tables")),
         })
 
@@ -192,9 +200,16 @@ class ScopeMatcher:
         return [s for s in schemas if self.schema_allowed(dbname, s)]
 
 
-def build_matcher(config: dict, args=None, node: str = None) -> ScopeMatcher:
-    """Build a matcher from config plus optional CLI args."""
-    matcher = ScopeMatcher(config, default_database=node)
+def build_matcher(config: dict, args=None, node: str = None,
+                  schema_override: str = None) -> ScopeMatcher:
+    """Build a matcher from config plus optional CLI args.
+
+    `schema_override` is the value of `--schema`, which replaces the legacy
+    `comparison.schema` whitelist. Configured `scopes` still apply: the
+    override selects the schema, it does not bypass exclusions.
+    """
+    matcher = ScopeMatcher(config, default_database=node,
+                           schema_override=schema_override)
     if args is not None:
         matcher.add_overrides(
             exclude_databases=getattr(args, "exclude_databases", None),

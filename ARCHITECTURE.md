@@ -229,7 +229,7 @@ plpgsql 内 INSERT   ✓       ✓        ✗         ✓      ← 追踪函数�
 
 另外，sqlserver 模式下 **plpgsql 函数体内的任何 INSERT 都失败**（`PERFORM`
 可以），所以 `sp_track_write` 在该模式不创建，`app-db-setup` 改为打印普通
-INSERT 模板；其余三种模式仍使用存储函数，两者语义一致。
+INSERT 模板；其余三种模式仍使用存储函数。但 sqlserver 模式下 JDBC `autocommit=false` 同样会被裸 `BEGIN` 拒绝，业务写入与追踪记录只能分事务提交，不满足下面的同事务保证。
 
 ### 5. Workload 负载模块 — `workload/`
 
@@ -344,6 +344,10 @@ JDBC Connection Configuration:  autocommit = false
 ```
 
 业务写入与追踪记录要么都提交、要么都不提交，中间不存在故障可插入的窗口。
+
+> **sqlserver 兼容模式例外**：该模式不接受裸 `BEGIN`（psycopg2 与 Kingbase JDBC
+> 均实测如此），无法把业务写入与追踪记录放进同一事务；只能 `autocommit=true`
+> 分事务提交，故障窗口仍然存在。
 
 > **PostProcessor 不是独立线程。** 它在当前业务线程内、Sampler 之后顺序
 > 执行，并复用同一 JDBC Connection Configuration 的连接（JMeter 连接池

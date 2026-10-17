@@ -93,6 +93,11 @@ class ConsistencySession:
         self.lsn_timeout = int(cfg.get("lsn_timeout", DEFAULT_LSN_TIMEOUT))
         self.capabilities = {}
         self.notes = []
+        # Change counters are only evidence of writes on a primary. Set to
+        # the primary during preflight; on a standby-only comparison it
+        # stays at `base`, whose counters read zero and are rejected by
+        # DatabasePool.table_change_counter().
+        self.counter_node = base
 
     # -- Level 0: what is this environment even capable of? ----------------
 
@@ -114,11 +119,17 @@ class ConsistencySession:
                     if self.pool.current_wal_lsn(n) is not None:
                         caps["primary"] = n
             caps["lsn"] = bool(caps["primary"]) and bool(caps["standbys"])
-            total, _ = self.pool.table_change_counter(self.base, schema, list(tables))
+            self.counter_node = caps["primary"] or self.base
+            total, _ = self.pool.table_change_counter(
+                self.counter_node, schema, list(tables))
             caps["change_counter"] = total is not None
         except Exception as e:
             caps["error"] = str(e)
 
+        if caps.get("primary") and caps["primary"] != self.base:
+            self.notes.append(
+                "变更计数取自主库 %s（基准节点 %s 为备库，其统计不反映"
+                "经 WAL 复制的写入）" % (caps["primary"], self.base))
         if not caps["lsn"] and caps["standbys"]:
             self.notes.append("缺少可用的 LSN 函数或没有主库连接，无法确认复制追平状态")
         if not caps["standbys"]:
@@ -167,7 +178,8 @@ class ConsistencySession:
                     "本轮对 UPDATE/DELETE 的差异无法与复制延迟区分"
                     % self.quiesce_seconds)
 
-        counter, _ = self.pool.table_change_counter(self.base, schema, tables)
+        counter, _ = self.pool.table_change_counter(
+            self.counter_node, schema, tables)
         ctx["counter_start"] = counter
         if self.capabilities.get("lsn") and self.capabilities.get("primary"):
             ctx["lsn_start"] = self.pool.current_wal_lsn(self.capabilities["primary"])
@@ -184,7 +196,7 @@ class ConsistencySession:
         must never override a positive detection of writes.
         """
         mode = ctx.get("mode", "loose")
-        notes = list(ctx.get("notes", []))
+        notes = list(self.notes) + list(ctx.get("notes", []))
         lagging = []
 
         quiet = None      # None = no evidence either way
@@ -195,7 +207,7 @@ class ConsistencySession:
         counter = None
         if ctx.get("counter_start") is not None:
             counter, _ = self.pool.table_change_counter(
-                self.base, ctx["schema"], ctx["tables"])
+                self.counter_node, ctx["schema"], ctx["tables"])
 
         # Signal 1: LSN bracketing.
         if ctx.get("lsn_start") is not None:
@@ -203,7 +215,17 @@ class ConsistencySession:
             lsn_end = self.pool.current_wal_lsn(primary)
             if lsn_end is not None:
                 if lsn_end == ctx["lsn_start"]:
-                    quiet, basis = True, "读取期间主库 LSN 未变化（%s）" % lsn_end
+                    # No new commits arrived while reading, but a standby
+                    # may still be replaying older commits. Until it has
+                    # replayed to the start point, the two sides did not
+                    # see the same state.
+                    not_replayed = self._lagging_now(ctx["lsn_start"])
+                    if not_replayed:
+                        quiet, basis = False, (
+                            "读取期间主库 LSN 未变化（%s），但备库尚未回放到"
+                            "该点: %s" % (lsn_end, ", ".join(not_replayed)))
+                    else:
+                        quiet, basis = True, "读取期间主库 LSN 未变化（%s）" % lsn_end
                 else:
                     # The LSN moves for reasons that have nothing to do with
                     # the data under test: repmgr heartbeats, autovacuum,
@@ -282,14 +304,16 @@ class ConsistencySession:
         max_wait = max_wait if max_wait is not None else (self.quiesce_seconds * 6 + 10)
 
         start = time.time()
-        last, _ = self.pool.table_change_counter(self.base, schema, tables)
+        last, _ = self.pool.table_change_counter(
+            self.counter_node, schema, tables)
         if last is None:
             return False
         last_change_at = time.time()
 
         while time.time() - start < max_wait:
             time.sleep(poll)
-            cur, _ = self.pool.table_change_counter(self.base, schema, tables)
+            cur, _ = self.pool.table_change_counter(
+                self.counter_node, schema, tables)
             if cur is None:
                 return False
             if cur != last:
@@ -302,6 +326,24 @@ class ConsistencySession:
 
         logger.warning("等待 %ds 未获得静默窗口", self.quiesce_seconds)
         return False
+
+    def _lagging_now(self, target_lsn):
+        """Standbys that have not replayed up to `target_lsn` right now.
+
+        Used to validate the LSN bracket: "primary LSN unchanged" only
+        proves the primary saw no new commits, not that every standby had
+        already applied the older ones.
+        """
+        target = parse_lsn(target_lsn)
+        standbys = list(self.capabilities.get("standbys", []))
+        if target is None:
+            return standbys
+        lagging = []
+        for n in standbys:
+            cur = parse_lsn(self.pool.last_wal_replay_lsn(n))
+            if cur is None or cur < target:
+                lagging.append(n)
+        return lagging
 
     def wait_lsn_all(self, target_lsn, timeout=None):
         """Wait for every standby to replay past `target_lsn`.

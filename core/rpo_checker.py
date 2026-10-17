@@ -22,15 +22,13 @@ import json
 from datetime import datetime
 
 from utils.db import DatabasePool
-from utils.scope import build_matcher
+from utils.scope import build_matcher, TOOL_TABLES
 
 logger = logging.getLogger("comparator.rpo")
 
-# Tables the tool itself owns. They grow while a check runs -- _rpo_snapshots
-# gains a row per table, _rpo_markers gains one per marker -- so snapshotting
-# them would report a made-up delta and bury the real signal. Excluded
-# unconditionally, independent of configuration.
-TOOL_TABLES = ("_rpo_markers", "_rpo_snapshots", "_app_db_tracking")
+# TOOL_TABLES (utils.scope) are excluded unconditionally: the tool's own
+# tables grow while a check runs, so snapshotting them would report a
+# made-up delta and bury the real signal.
 
 
 def _quote_ident(name: str) -> str:
@@ -123,6 +121,15 @@ class RPOChecker:
         """
         batch_id = uuid.uuid4().hex[:16]
         tables = self._select_tables(tables)
+
+        # Validate every table before writing anything: a typo halfway
+        # through used to leave a half-written snapshot behind, with no
+        # batch id printed and no way to clean it up.
+        for table in tables:
+            try:
+                self.pool.resolve_table(self.node, self.schema, table)
+            except Exception as e:
+                raise ValueError("表 %s 不存在或不可读取: %s" % (table, e))
 
         for table in tables:
             count = self.pool.get_row_count(self.node, self.schema, table)

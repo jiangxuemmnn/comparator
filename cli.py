@@ -27,6 +27,7 @@ import os
 import time
 import signal
 import json
+import yaml
 from datetime import datetime
 
 __version__ = "2.0.0"
@@ -72,7 +73,14 @@ def _print_result(result: dict, fmt: str = "table"):
                 row.append("%d/%d" % (r.get("chunks_diff", 0), r.get("chunks_total", 0)))
             else:
                 row.append("-")
-            row.append("OK" if r.get("identical") else "DIFF")
+            conf = r.get("confidence")
+            if conf in ("unavailable", "aborted"):
+                status = "N/A"
+            elif conf == "row_count_only" and r.get("identical"):
+                status = "INFO"
+            else:
+                status = "OK" if r.get("identical") else "DIFF"
+            row.append(status)
             rows.append(row)
 
         headers = ["Table", "Rows(A)", "Rows(B)", "Chunks", "Status"]
@@ -131,11 +139,24 @@ def _print_result(result: dict, fmt: str = "table"):
                 print("       值不同 : %s" % (loc.get("value_mismatch"),))
                 if loc.get("truncated"):
                     print("       （列表已截断）")
+            # native returns its findings under diff_sample rather than
+            # diff_details/localized.
+            sample = r.get("diff_sample") or {}
+            for key, label in (("in_a_not_in_b", "仅A有"),
+                               ("in_b_not_in_a", "仅B有"),
+                               ("value_mismatch", "值不同")):
+                vals = sample.get(key) or []
+                if vals:
+                    print("       %s  : %s" % (label, vals))
+            if r.get("truncated"):
+                print("       （列表已截断）")
 
     # Anything the run could not decide is stated, not folded into PASS/FAIL.
-    inconclusive = [r for r in result.get("results", [])
-                    if r.get("confidence") in ("row_count_only", "unavailable",
-                                               "aborted")]
+    inconclusive = [
+        r for r in result.get("results", [])
+        if r.get("confidence") in ("unavailable", "aborted")
+        or (r.get("confidence") == "row_count_only" and r.get("identical"))
+    ]
     if inconclusive:
         print("\n以下表的结论不完整:")
         for r in inconclusive:
@@ -147,7 +168,8 @@ def _print_result(result: dict, fmt: str = "table"):
 def cmd_node_compare(args, config, pool):
     """Compare data across database nodes."""
     logger = setup_logger(config)
-    tables = args.tables.split(",") if args.tables else None
+    tables = ([t.strip() for t in args.tables.split(",") if t.strip()]
+              if args.tables else None)
 
     nodes = getattr(args, "nodes", None)
     if nodes:
@@ -186,7 +208,7 @@ def cmd_node_compare(args, config, pool):
 
     if not args.node_a or not args.node_b:
         print("Error: 需要 -a/-b 指定两个节点，或用 --nodes 指定多个节点")
-        return 1
+        return 2
 
     logger.info("Node comparison: %s vs %s, backend=%s",
                 args.node_a, args.node_b, args.backend)
@@ -216,6 +238,12 @@ def _with_consistency(pool, config, args, nodes, base, tables, fn):
     at different moments happened to agree or not", which is not the same
     claim and should not be printed as one.
     """
+    mode = getattr(args, "consistency_mode", None)
+    watermark = getattr(args, "watermark", None)
+    if mode == "watermark" and not watermark:
+        print("警告: --consistency-mode watermark 需要同时提供 --watermark <值>；"
+              "未提供时水位线不生效，实际比较的是整表。", file=sys.stderr)
+
     if getattr(args, "no_consistency", False):
         return fn(), None
 
@@ -227,19 +255,12 @@ def _with_consistency(pool, config, args, nodes, base, tables, fn):
         except Exception:
             watch = []
 
-    mode = getattr(args, "consistency_mode", None)
-    watermark = getattr(args, "watermark", None)
-    if mode == "watermark" and not watermark:
-        print("警告: --consistency-mode watermark 需要同时提供 --watermark <值>；"
-              "未提供时水位线不生效，实际比较的是整表。", file=sys.stderr)
-
     session = ConsistencySession(
         pool, config, nodes, base, mode=mode)
     if getattr(args, "wait_quiesce", None):
         session.quiesce_seconds = int(args.wait_quiesce)
     session.preflight(schema, watch)
-    ctx = session.begin(schema, watch,
-                        watermark=getattr(args, "watermark", None))
+    ctx = session.begin(schema, watch, watermark=watermark)
     result = fn()
     assessment = session.end(ctx)
     result["consistency"] = assessment
@@ -282,7 +303,17 @@ def _print_multi_result(result: dict, fmt: str = "table"):
                 cell = "DIFF"
             else:
                 st = node_status.get(n)
-                cell = {"OK": "OK", "UNREACHABLE": "UNREACH"}.get(st, "-")
+                if st == "UNREACHABLE":
+                    cell = "UNREACH"
+                elif (r.get("conclusion") == "INCONCLUSIVE"
+                      and "UNREACHABLE" not in node_status.values()):
+                    # No outlier to point at (no majority, no primary key,
+                    # or an unresolved chunk): the cell is not "OK". When a
+                    # node is unreachable, the reachable nodes are still OK
+                    # and the verdict's incompleteness is shown by UNREACH.
+                    cell = "?"
+                else:
+                    cell = {"OK": "OK"}.get(st, "-")
             row.append(cell)
         row.append(r.get("conclusion", ""))
         rows.append(row)
@@ -355,6 +386,11 @@ def cmd_app_db_setup(args, config, pool):
         print("  table_name, pk_values, row_data）：")
         print()
         print("  " + " ".join(info["insert_sql"].split()))
+        print()
+        print("注意: 该模式的 JDBC autocommit=false 会触发裸 BEGIN 语法错误，")
+        print("      业务写入与追踪记录无法在同一事务内完成；只能使用")
+        print("      autocommit=true 分事务提交，存在故障窗口，不能用于")
+        print("      严格的撕裂事务判定。")
     print()
     print("After JMeter finishes, verify with:")
     print("  python cli.py -c %s app-db-verify -n %s" % (args.config, args.node))
@@ -390,13 +426,18 @@ def cmd_app_db_verify(args, config, pool):
             print("  Superseded (older records):  %d" % result["superseded"])
         print("  Missing (data lost):     %d" % result["missing"])
         print("  Mismatch (wrong value):  %d" % result["mismatch"])
-        print("  Result:  %s" % ("PASS" if result["success"] else "FAIL"))
+        if result["total"] == 0:
+            print("  Result:  NO_DATA（没有需要校验的记录）")
+        else:
+            print("  Result:  %s" % ("PASS" if result["success"] else "FAIL"))
 
         if result.get("torn_transactions"):
             print("\n  撕裂事务（同一事务的部分写操作落库、部分没有）:")
             for t in result["torn_transactions"][:20]:
-                print("    txn=%s  %d/%d 成功  %s" % (
-                    t["txn_id"], t["ok_ops"], t["total_ops"], t["detail"]))
+                batch = (" (batch=%s)" % t["batch_id"]
+                         if t.get("batch_id") else "")
+                print("    txn=%s%s  %d/%d 成功  %s" % (
+                    t["txn_id"], batch, t["ok_ops"], t["total_ops"], t["detail"]))
 
         if result["errors"]:
             print("\n  Error details (first 20):")
@@ -478,13 +519,21 @@ def cmd_rpo_plant(args, config, pool):
     schema = args.schema or config["comparison"]["schema"]
 
     rpo = RPOChecker(pool, args.node, schema, config=config)
-    tables = args.tables.split(",") if args.tables else None
+    tables = ([t.strip() for t in args.tables.split(",") if t.strip()]
+              if args.tables else None)
 
     batch_id = rpo.plant_markers(tables=tables, marker_count=args.marker_count)
+    if args.format == "json":
+        print(json.dumps({
+            "node": args.node,
+            "batch_id": batch_id,
+            "marker_count": args.marker_count,
+        }, indent=2, ensure_ascii=False))
+        return 0
     print("RPO markers planted!")
     print("  Node:     %s" % args.node)
     print("  Batch ID: %s" % batch_id)
-    print("  Markers:  %d per table" % args.marker_count)
+    print("  Markers:  %d (batch-wide, not per table)" % args.marker_count)
     print()
     print("Now trigger your fault/failover scenario.")
     print("After recovery, run:")
@@ -845,7 +894,7 @@ def cmd_schedule(args, config, pool):
 
     if interval <= 0:
         print("Error: 需要 --interval（或在 config 的 schedule.interval 中设置）为正整数秒")
-        return 1
+        return 2
 
     sub_args = list(args.sub_args)
 
@@ -856,7 +905,7 @@ def cmd_schedule(args, config, pool):
     if not sub_args:
         print("Error: Must specify a subcommand after --, e.g.:")
         print("  python cli.py -c config.yaml schedule --interval 300 -- node-compare --nodes node1,node2,node3")
-        return 1
+        return 2
 
 
     if report_dir:
@@ -1226,7 +1275,8 @@ Examples:
     p_rp.add_argument("-t", "--tables", default=None,
                       help="Comma-separated list of tables to track")
     p_rp.add_argument("--marker-count", type=int, default=10,
-                      help="Number of markers per table (default: 10)")
+                      help="Number of replication-probe markers planted for "
+                           "the batch (default: 10)")
 
     # rpo-check
     p_rc = sub.add_parser("rpo-check", parents=[common], help="Check RPO data loss after fault recovery")
@@ -1327,7 +1377,7 @@ def main():
         # An uncaught error means the command could not produce an answer;
         # that is exit 2 ("inconclusive"), not 1 ("the data differs").
         print("Error: %s" % e, file=sys.stderr)
-        if not isinstance(e, (ValueError, FileNotFoundError)):
+        if not isinstance(e, (ValueError, FileNotFoundError, yaml.YAMLError)):
             import traceback
             traceback.print_exc()
         return 2

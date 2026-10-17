@@ -19,7 +19,7 @@ import time
 from concurrent.futures import ThreadPoolExecutor, as_completed
 
 from utils.db import DatabasePool
-from utils.scope import build_matcher
+from utils.scope import build_matcher, TOOL_TABLES
 from backends.checksum import compare_table_checksum
 from backends.native import compare_table_native
 from backends.pg_comparator import run_pg_comparator, check_pg_comparator_installed
@@ -88,30 +88,42 @@ def list_backends() -> dict:
 # Table discovery through the scope rules
 # ---------------------------------------------------------------------------
 
-def discover_tables(pool, config, node, tables=None, matcher=None):
+def discover_tables(pool, config, node, tables=None, matcher=None,
+                    schema_override=None):
     """Resolve the (schema, table) pairs this run should compare on `node`.
 
     `tables` is an explicit list of table names, or None to take everything
     the scope allows. Either way the scope rules are applied last, so an
     excluded table stays excluded even when the user names it with -t.
+
+    `schema_override` is `--schema`: it replaces the schema whitelist used
+    for discovery, while configured exclusions still apply. Tool-owned
+    tables are always removed.
     """
     cmp_cfg = config.get("comparison", {}) or {}
-    matcher = matcher or build_matcher(config, node=node)
+    matcher = matcher or build_matcher(config, node=node,
+                                       schema_override=schema_override)
 
     dbname = pool.get_database_name(node)
     if not matcher.database_allowed(dbname):
         logger.info("Database '%s' excluded by scope; nothing to compare", dbname)
         return []
 
-    all_schemas = pool.get_schemas(node)
-    allowed_schemas = matcher.filter_schemas(dbname, all_schemas)
-    if not allowed_schemas:
+    if schema_override:
+        allowed_schemas = matcher.filter_schemas(dbname, [schema_override])
+    else:
+        all_schemas = pool.get_schemas(node)
+        allowed_schemas = matcher.filter_schemas(dbname, all_schemas)
+    if not allowed_schemas and not schema_override:
         allowed_schemas = [cmp_cfg.get("schema") or "public"]
 
     pairs = []
     if tables:
         # Explicit names may live in any allowed schema.
         for tbl in tables:
+            if tbl in TOOL_TABLES:
+                logger.info("Tool table %s always excluded", tbl)
+                continue
             for schema in allowed_schemas:
                 if not matcher.table_allowed(dbname, schema, tbl):
                     logger.info("Table %s.%s excluded by scope", schema, tbl)
@@ -136,6 +148,8 @@ def discover_tables(pool, config, node, tables=None, matcher=None):
             logger.warning("Cannot list tables in %s on %s: %s", schema, node, e)
             continue
         for tbl in matcher.filter_tables(dbname, schema, found):
+            if tbl in TOOL_TABLES:
+                continue
             pairs.append((schema, tbl))
     return _dedupe(pairs)
 
@@ -175,20 +189,25 @@ def run_node_comparison(pool: DatabasePool, config: dict,
                         watermark=None) -> dict:
     """Compare two nodes. Return shape is unchanged from the original API."""
     cmp_cfg = config.get("comparison", {}) or {}
+    schema_explicit = schema is not None
     schema = schema or cmp_cfg.get("schema", "public")
     chunk_size = cmp_cfg.get("chunk_size", 10000)
     parallel = cmp_cfg.get("parallel", 4)
-    matcher = build_matcher(config, args, node=node_a)
+    matcher = build_matcher(config, args, node=node_a,
+                            schema_override=schema if schema_explicit else None)
 
     if tables:
         candidates = _split_qualified(tables, schema)
         selected = [(s, t) for (s, t) in candidates
-                    if matcher.table_allowed(pool.get_database_name(node_a), s, t)]
-        skipped = [t for (s, t) in candidates if (s, t) not in selected]
+                    if t not in TOOL_TABLES
+                    and matcher.table_allowed(pool.get_database_name(node_a), s, t)]
+        skipped = [c for c in candidates if c not in selected]
         if skipped:
             logger.info("Excluded by scope: %s", ", ".join("%s.%s" % p for p in skipped))
     else:
-        selected = discover_tables(pool, config, node_a, tables=None, matcher=matcher)
+        selected = discover_tables(
+            pool, config, node_a, tables=None, matcher=matcher,
+            schema_override=schema if schema_explicit else None)
 
     if not selected:
         logger.warning("No tables selected for comparison")
@@ -322,9 +341,14 @@ def run_multi_node_comparison(pool: DatabasePool, config: dict, nodes: list,
                               args=None, watermark=None,
                               max_workers: int = 4) -> dict:
     """Compare two or more nodes in one matrix pass."""
+    schema_explicit = schema is not None
     schema = schema or (config.get("comparison", {}) or {}).get("schema", "public")
+    if primary and primary not in nodes:
+        raise ValueError(
+            "基准节点 %s 不在节点列表中（%s）" % (primary, ", ".join(nodes)))
     base = primary or nodes[0]
-    matcher = build_matcher(config, args, node=base)
+    matcher = build_matcher(config, args, node=base,
+                            schema_override=schema if schema_explicit else None)
 
     if backend in PAIRWISE_ONLY and len(nodes) > 2:
         raise ValueError(
@@ -336,14 +360,19 @@ def run_multi_node_comparison(pool: DatabasePool, config: dict, nodes: list,
     if tables:
         dbname = pool.get_database_name(base)
         pairs = [(s, t) for (s, t) in _split_qualified(tables, schema)
-                 if matcher.table_allowed(dbname, s, t)]
+                 if t not in TOOL_TABLES
+                 and matcher.table_allowed(dbname, s, t)]
     else:
-        pairs = discover_tables(pool, config, base, tables=None, matcher=matcher)
+        pairs = discover_tables(
+            pool, config, base, tables=None, matcher=matcher,
+            schema_override=schema if schema_explicit else None)
 
     if not pairs:
         return {
             "success": True, "conclusion": "CONSISTENT", "exit_code": 0,
-            "backend": backend, "nodes": list(nodes), "base": base,
+            "backend": backend, "mode": "primary" if primary else "matrix-vote",
+            "base": base, "schema": schema,
+            "nodes": list(nodes), "unreachable": [],
             "tables_checked": 0, "tables_diff": 0, "tables_inconclusive": 0,
             "total_chunks": 0, "outlier_summary": [], "warnings": [],
             "results": [], "total_time": 0.0,

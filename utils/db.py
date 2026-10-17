@@ -566,9 +566,23 @@ class DatabasePool:
         and over pg_current_wal_lsn() because autovacuum and checkpoints
         advance WAL without any user-visible data change.
 
+        A standby's counters stay at zero: changes applied through WAL are
+        not attributed to the standby's local statistics. Returning None
+        there prevents a comparison based on a standby from mistaking
+        "replicated writes" for "no writes" and claiming determinism.
+
+        Table names are matched case-insensitively and schema prefixes are
+        ignored, because callers may pass `-t Accounts` or
+        `-t public.accounts` while pg_stat_user_tables reports the stored
+        (usually lowercase, unqualified) name.
+
         Returns (total, per_table_dict) or (None, {}) when unsupported.
         """
         if not tables:
+            return None, {}
+        if self.is_in_recovery(name):
+            logger.debug("Node %s is a standby; change counters are not "
+                         "evidence of writes", name)
             return None, {}
         try:
             rows = self.execute(
@@ -584,8 +598,14 @@ class DatabasePool:
         per_table = {}
         for r in rows:
             per_table[r[0]] = r[1] or 0
-        total = sum(per_table.get(t, 0) for t in tables)
-        return total, {t: per_table.get(t, 0) for t in tables}
+        by_lower = {str(k).lower(): v for k, v in per_table.items()}
+
+        def _lookup(table):
+            base = str(table).rsplit(".", 1)[-1].lower()
+            return by_lower.get(base, 0)
+
+        total = sum(_lookup(t) for t in tables)
+        return total, {t: _lookup(t) for t in tables}
 
     # -- lifecycle ---------------------------------------------------------
 

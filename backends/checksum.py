@@ -82,12 +82,18 @@ def _pk_predicate(pk_cols: list[str], lo=None, hi=None):
 
     if hi is not None:
         branch = []
+        last = len(pk_cols) - 1
         for i, col in enumerate(pk_cols):
             piece = []
             for j in range(i):
                 piece.append("%s = %%s" % quote_ident(pk_cols[j]))
                 params.append(hi[j])
-            piece.append("%s <= %%s" % quote_ident(col))
+            # Lexicographic (a, b) <= (hi0, hi1) is
+            #   a < hi0 OR (a = hi0 AND b <= hi1)
+            # Using `<=` on every column would also admit (hi0, anything),
+            # pulling rows from the next chunk into this one's diff report.
+            op = "<=" if i == last else "<"
+            piece.append("%s %s %%s" % (quote_ident(col), op))
             params.append(hi[i])
             branch.append("(%s)" % " AND ".join(piece))
         parts.append("(%s)" % " OR ".join(branch))
@@ -290,6 +296,8 @@ def compare_table_checksum(pool, node_a: str, node_b: str,
     if not pk_cols:
         logger.warning("%s.%s has no primary key; falling back to row-count only",
                        schema, table)
+        if watermark is not None:
+            logger.warning("watermark ignored: table has no primary key")
         return {
             "table": "%s.%s" % (schema, table),
             "method": "row_count",
@@ -322,6 +330,11 @@ def compare_table_checksum(pool, node_a: str, node_b: str,
 
     if watermark is not None and len(pk_cols) != 1:
         logger.warning("watermark ignored: requires a single-column primary key")
+    elif watermark is not None and any(
+            k in pk_type for k in ("char", "text", "uuid")):
+        logger.warning(
+            "watermark on a %s primary key: only meaningful if values are "
+            "monotonically increasing", pk_type)
 
     if rangeable:
         cuts, chunks_a = scan_digests(

@@ -117,6 +117,11 @@ def setup_tracking(pool: DatabasePool, node: str, schema: str = "public",
     """
     if with_function is None:
         with_function = not pool.is_sqlserver(node)
+    if not with_function:
+        logger.warning(
+            "该节点为 sqlserver 兼容模式：JDBC autocommit=false 会触发裸 "
+            "BEGIN 语法错误，业务写入与追踪记录无法放在同一事务内；"
+            "只能使用 autocommit=true 分事务提交，存在故障窗口")
 
     pool.execute_ddl(node, CREATE_TRACKING_TABLE.format(
         schema=schema, ts=pool.timestamp_type(node)))
@@ -223,14 +228,22 @@ def verify_batch(pool: DatabasePool, node: str,
             (batch_id,),
         )
     else:
-        records = pool.execute(
-            node,
-            "SELECT id, batch_id, txn_id, request_id, operation, table_name, "
-            "pk_values, row_data "
-            "FROM %s._app_db_tracking "
-            "WHERE NOT verified "
-            "ORDER BY id" % schema,
-        )
+        try:
+            records = pool.execute(
+                node,
+                "SELECT id, batch_id, txn_id, request_id, operation, table_name, "
+                "pk_values, row_data "
+                "FROM %s._app_db_tracking "
+                "WHERE NOT verified "
+                "ORDER BY id" % schema,
+            )
+        except Exception as e:
+            return {
+                "total": 0, "verified": 0, "missing": 0, "mismatch": 0,
+                "errors_count": 0, "success": False, "errors": [],
+                "torn_transactions": [],
+                "error": ("无法读取追踪表（可能尚未执行 app-db-setup）: %s" % e),
+            }
 
     total = len(records)
     if total == 0:
@@ -396,14 +409,15 @@ def _find_torn_transactions(pool, node, schema, batch_id, outcomes):
         if batch_id:
             rows = pool.execute(
                 node,
-                "SELECT id, txn_id, verified FROM %s "
+                "SELECT id, batch_id, txn_id, verified FROM %s "
                 "WHERE batch_id = %%s AND txn_id IS NOT NULL"
                 % qualified(schema, "_app_db_tracking"),
                 (batch_id,))
         else:
             rows = pool.execute(
                 node,
-                "SELECT id, txn_id, verified FROM %s WHERE txn_id IS NOT NULL"
+                "SELECT id, batch_id, txn_id, verified FROM %s "
+                "WHERE txn_id IS NOT NULL"
                 % qualified(schema, "_app_db_tracking"))
     except Exception as e:
         logger.debug("torn-transaction query skipped: %s", e)
@@ -413,22 +427,26 @@ def _find_torn_transactions(pool, node, schema, batch_id, outcomes):
     for r in rows:
         oid = r["id"]
         ok = verdict[oid] if oid in verdict else bool(r["verified"])
-        groups.setdefault(r["txn_id"], []).append(ok)
+        # txn_id is only unique within a batch: test runs commonly reuse
+        # T1/T2. Grouping by txn_id alone merged unrelated batches and
+        # could both invent a tear and mask a real one.
+        groups.setdefault((r["batch_id"], r["txn_id"]), []).append(ok)
 
     torn = []
-    for txn, results in groups.items():
+    for (batch, txn), results in groups.items():
         if len(results) < 2:
             continue
         if all(results) or not any(results):
             continue
         torn.append({
+            "batch_id": batch,
             "txn_id": txn,
             "total_ops": len(results),
             "ok_ops": sum(1 for r in results if r),
             "failed_ops": sum(1 for r in results if not r),
             "detail": "同一事务的部分写操作已落库、部分没有 —— 事务被撕裂",
         })
-    torn.sort(key=lambda d: d["txn_id"])
+    torn.sort(key=lambda d: (d["batch_id"], d["txn_id"]))
     return torn
 
 

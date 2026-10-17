@@ -121,6 +121,10 @@ class WorkloadRunner:
                 statements = [s.strip() for s in sql.split(";") if s.strip()]
                 for stmt in statements:
                     cur.execute(stmt)
+                    # sqlserver compatibility mode swallows runtime errors
+                    # (empty statusmessage, no exception); without this a
+                    # failed write would be counted as a success.
+                    self.pool._check_statement(conn_name, cur, stmt)
             with self._lock:
                 self._stats["total_ops"] += 1
                 self._stats["success_ops"] += 1

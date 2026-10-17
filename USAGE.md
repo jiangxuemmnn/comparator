@@ -16,7 +16,7 @@
 | 节点对比（checksum / native） | ✅ | ✅ | ✅ | ✅ |
 | 多节点矩阵 + 异常定位 | ✅ | ✅ | ✅ | ✅ |
 | 一致性判定（LSN / 变更计数） | ✅ | ✅ | ✅ | ✅ |
-| 应用-DB 追踪 | ✅ 存储函数 | ✅ 存储函数 | ✅ **普通 INSERT** | ✅ 存储函数 |
+| 应用-DB 追踪 | ✅ 存储函数 | ✅ 存储函数 | ⚠️ 仅分事务（见 §4.2） | ✅ 存储函数 |
 | RPO 检测 | ✅ | ✅ | ✅ | ✅ |
 | 定时巡检 | ✅ | ✅ | ✅ | ✅ |
 
@@ -363,7 +363,11 @@ Thread Group
 可直接使用的模板见 `examples/jmeter_tracking.jmx`（已在 oracle 模式下实测：
 2 线程 × 5 循环，10 条业务写入、10 条追踪记录、校验全部通过、JTL 对账四象限正确）。
 
-**sqlserver 模式**：把 `track write` 换成 `app-db-setup` 打印的普通 INSERT 即可。
+**sqlserver 模式（重要限制）**：把 `track write` 换成 `app-db-setup` 打印的普通 INSERT，
+但这只能在 JDBC `autocommit=true` 下工作：该模式的 Kingbase JDBC 驱动在
+`autocommit=false` 时同样会发送裸 `BEGIN`，被服务端拒绝（实测报
+`syntax error at end of input`）。因此**业务写入与追踪记录无法放在同一事务内**，
+只能分事务提交，故障窗口重新出现，不能用于严格的撕裂事务判定。
 
 ### 4.3 使用步骤
 
