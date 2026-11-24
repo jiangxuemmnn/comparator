@@ -30,7 +30,7 @@ import json
 import yaml
 from datetime import datetime
 
-__version__ = "2.0.0"
+__version__ = "1.0.0"
 
 # Add project root to path
 sys.path.insert(0, os.path.dirname(os.path.abspath(__file__)))
@@ -359,9 +359,24 @@ def _print_multi_result(result: dict, fmt: str = "table"):
         print("\n  警告: %s" % w)
 
 
+def _require_writable(pool, node, command):
+    """Fail write commands with a readable message before issuing DDL/DML."""
+    if pool.is_in_recovery(node):
+        raise ValueError("%s 需要可写节点；当前节点 %s 是备库，请改用主节点"
+                         % (command, node))
+
+
+def _rpo_schema(args, config):
+    """RPO schema: CLI > rpo.marker_schema > comparison.schema."""
+    return (args.schema
+            or (config.get("rpo") or {}).get("marker_schema")
+            or config["comparison"]["schema"])
+
+
 def cmd_app_db_setup(args, config, pool):
     """Create tracking table (and stored function where supported)."""
     logger = setup_logger(config)
+    _require_writable(pool, args.node, "app-db-setup")
     schema = args.schema or config["comparison"]["schema"]
     info = setup_tracking(pool, args.node, schema)
     print("Tracking infrastructure created on node '%s' (mode: %s)"
@@ -484,6 +499,7 @@ def cmd_app_db_status(args, config, pool):
 def cmd_app_db_teardown(args, config, pool):
     """Drop tracking table and stored function."""
     logger = setup_logger(config)
+    _require_writable(pool, args.node, "app-db-teardown")
     schema = args.schema or config["comparison"]["schema"]
     teardown_tracking(pool, args.node, schema)
     print("Tracking infrastructure removed from node '%s'" % args.node)
@@ -516,9 +532,13 @@ def cmd_jtl_reconcile(args, config, pool):
 def cmd_rpo_plant(args, config, pool):
     """Plant RPO markers before a fault event."""
     logger = setup_logger(config)
-    schema = args.schema or config["comparison"]["schema"]
+    if args.marker_count < 1:
+        raise ValueError("--marker-count 必须大于等于 1")
+    _require_writable(pool, args.node, "rpo-plant")
+    schema = _rpo_schema(args, config)
 
-    rpo = RPOChecker(pool, args.node, schema, config=config)
+    rpo = RPOChecker(pool, args.node, schema, config=config,
+                     business_schema=args.schema or config["comparison"]["schema"])
     tables = ([t.strip() for t in args.tables.split(",") if t.strip()]
               if args.tables else None)
 
@@ -544,9 +564,12 @@ def cmd_rpo_plant(args, config, pool):
 def cmd_rpo_check(args, config, pool):
     """Check RPO data loss after fault recovery."""
     logger = setup_logger(config)
-    schema = args.schema or config["comparison"]["schema"]
+    schema = _rpo_schema(args, config)
 
-    rpo = RPOChecker(pool, args.node, schema, config=config)
+    # check is read-only so it also works on a standby. Table creation belongs
+    # to rpo-plant; --teardown is the only write operation in this command.
+    rpo = RPOChecker(pool, args.node, schema, config=config, ensure_tables=False,
+                     business_schema=args.schema or config["comparison"]["schema"])
     result = rpo.check_all(args.batch_id)
 
     if result.get("error"):
@@ -602,6 +625,7 @@ def cmd_rpo_check(args, config, pool):
             print("  Rows lost:    %d" % s["rows_lost"])
 
     if args.teardown:
+        _require_writable(pool, args.node, "rpo-check --teardown")
         rpo.teardown()
         logger.info("RPO tracking tables dropped")
 
@@ -611,6 +635,7 @@ def cmd_rpo_check(args, config, pool):
 def cmd_gen_data(args, config, pool):
     """Generate test data on a node."""
     logger = setup_logger(config)
+    _require_writable(pool, args.node, "gen-data")
     schema = args.schema or config["comparison"]["schema"]
 
     gen = DataGenerator(pool, args.node, schema)
@@ -636,11 +661,16 @@ def cmd_gen_data(args, config, pool):
 def cmd_run_workload(args, config, pool):
     """Run a custom workload from YAML file."""
     logger = setup_logger(config)
+    _require_writable(pool, args.node, "run-workload")
     schema = args.schema or config["comparison"]["schema"]
 
     runner = WorkloadRunner(pool, args.node, schema)
     print("Running workload: %s" % args.workload)
-    stats = runner.run_file(args.workload)
+    workload = runner.load_workload(args.workload)
+    # config.workload supplies defaults only; YAML fields win.
+    for key, value in (config.get("workload") or {}).items():
+        workload.setdefault(key, value)
+    stats = runner.run(workload)
 
     if args.format == "json":
         print(json.dumps(stats, indent=2, ensure_ascii=False, default=str))
@@ -1147,74 +1177,77 @@ def _build_cmd_map():
 def _build_parser():
     """Build the argument parser."""
     parser = argparse.ArgumentParser(
-        description="Database Consistency Comparator - cluster data verification tool",
+        description="数据库一致性校验工具 —— 集群数据校验工具",
         formatter_class=argparse.RawDescriptionHelpFormatter,
         epilog="""
-Examples:
-  # Compare two nodes with checksum method
+示例：
+  # 使用 checksum 方式对比两个节点
   python cli.py -c config.yaml node-compare -a node1 -b node2
 
-  # Compare with native EXCEPT method, specific tables
+  # 使用 native 方式对比指定表
   python cli.py -c config.yaml node-compare -a node1 -b node2 --backend native -t accounts,orders
 
-  # JMeter: setup tracking, then JMeter calls sp_track_write(), then verify
+  # JMeter：先初始化追踪，再由 JMeter 调用 sp_track_write()，最后回验
   python cli.py -c config.yaml app-db-setup -n node1
   python cli.py -c config.yaml app-db-verify -n node1 --batch-id myrun001
 
-  # RPO: plant markers before fault
+  # RPO：故障前植入探针
   python cli.py -c config.yaml rpo-plant -n node1
 
-  # RPO: check after fault recovery
+  # RPO：故障恢复后检查
   python cli.py -c config.yaml rpo-check -n node1 -bid abc123
 
-  # Generate test data
+  # 生成测试数据
   python cli.py -c config.yaml gen-data -n node1 --accounts 5000
 
-  # Run a custom workload
+  # 执行自定义业务负载
   python cli.py -c config.yaml run-workload -n node1 -w workload/templates/transfer.yaml
 
-  # Schedule periodic comparison (every 5 minutes)
+  # 定时巡检（每 5 分钟）
   python cli.py -c config.yaml schedule --interval 300 -- node-compare -a node1 -b node2
 
-  # Generate a config template
+  # 生成配置模板
   python cli.py init-config
         """,
     )
 
     parser.add_argument("--version", action="version",
-                        version="comparator %s" % __version__)
+                        version="comparator %s" % __version__,
+                        help="显示版本号并退出")
     parser.add_argument("-c", "--config", default="config.yaml",
-                        help="Path to YAML config file (default: config.yaml)")
+                        help="YAML 配置文件路径（默认：config.yaml）")
     parser.add_argument("--schema", default=None,
-                        help="Database schema (overrides config)")
+                        help="数据库 schema（覆盖配置文件中的设置）")
     parser.add_argument("-f", "--format", choices=["table", "json"],
-                        default="table", help="Output format")
+                        default="table", help="输出格式")
 
     # The same three options are accepted after the subcommand as well.
     # USAGE.md documents `node-compare -a node1 -b node2 -f json`, and
     # argparse would otherwise reject -f there because it was declared only
     # on the top-level parser.
     common = argparse.ArgumentParser(add_help=False)
-    common.add_argument("-c", "--config", default=argparse.SUPPRESS)
-    common.add_argument("--schema", default=argparse.SUPPRESS)
+    common.add_argument("-c", "--config", default=argparse.SUPPRESS,
+                        help="YAML 配置文件路径（默认：config.yaml）")
+    common.add_argument("--schema", default=argparse.SUPPRESS,
+                        help="数据库 schema（覆盖配置文件中的设置）")
     common.add_argument("-f", "--format", choices=["table", "json"],
-                        default=argparse.SUPPRESS)
+                        default=argparse.SUPPRESS, help="输出格式")
 
-    sub = parser.add_subparsers(dest="command", help="Available commands")
+    sub = parser.add_subparsers(dest="command", title="可用命令")
 
     # node-compare
-    p_cmp = sub.add_parser("node-compare", parents=[common], help="Compare data between database nodes")
-    p_cmp.add_argument("-a", "--node-a", default=None, help="Source node name (from config)")
-    p_cmp.add_argument("-b", "--node-b", default=None, help="Target node name (from config)")
+    p_cmp = sub.add_parser("node-compare", parents=[common], help="对比数据库节点间的数据")
+    p_cmp.add_argument("-a", "--node-a", default=None, help="源节点名称（对应配置中的节点）")
+    p_cmp.add_argument("-b", "--node-b", default=None, help="目标节点名称（对应配置中的节点）")
     p_cmp.add_argument("--nodes", default=None,
                        help="逗号分隔的节点列表，做任意多节点矩阵对比，例如 node1,node2,node3")
     p_cmp.add_argument("--primary", default=None,
                        help="以指定节点为基准逐一对其他节点，替代多数派表决")
     p_cmp.add_argument("--backend", default="checksum",
                        choices=["checksum", "native", "pg_comparator", "data_diff"],
-                       help="Comparison backend (default: checksum)")
+                       help="对比引擎（默认：checksum）")
     p_cmp.add_argument("-t", "--tables", default=None,
-                       help="Comma-separated list of tables (default: all user tables)")
+                       help="逗号分隔的表名列表（默认：全部用户表）")
     # Scope overrides -- these narrow the set further and still apply when
     # -t names a table explicitly.
     p_cmp.add_argument("--exclude-tables", default=None,
@@ -1235,33 +1268,33 @@ Examples:
 
     # app-db-setup — JMeter integration: create tracking infrastructure
     p_adbs = sub.add_parser("app-db-setup", parents=[common],
-        help="Setup tracking table + stored function for JMeter")
-    p_adbs.add_argument("-n", "--node", required=True, help="Database node name")
+        help="初始化 JMeter 应用-DB 追踪表与存储函数")
+    p_adbs.add_argument("-n", "--node", required=True, help="数据库节点名称")
 
     # app-db-verify — JMeter integration: verify tracked writes
     p_adbv = sub.add_parser("app-db-verify", parents=[common],
-        help="Verify JMeter-tracked writes against actual data")
-    p_adbv.add_argument("-n", "--node", required=True, help="Database node name")
+        help="根据追踪记录回验 JMeter 写入的数据")
+    p_adbv.add_argument("-n", "--node", required=True, help="数据库节点名称")
     p_adbv.add_argument("--batch-id", default=None,
-                        help="Verify specific batch ID (default: all unverified)")
+                        help="指定要回验的批次 ID（默认：全部未回验记录）")
     p_adbv.add_argument("--no-mark", action="store_true",
-                        help="Do not mark verified records (re-verify next time)")
+                        help="不标记已回验记录（下次会重复回验）")
 
     # app-db-status — show batch summaries
     p_adbst = sub.add_parser("app-db-status", parents=[common],
-        help="Show summary of all tracking batches")
-    p_adbst.add_argument("-n", "--node", required=True, help="Database node name")
+        help="查看各追踪批次的汇总")
+    p_adbst.add_argument("-n", "--node", required=True, help="数据库节点名称")
 
     # app-db-teardown — cleanup
     p_adbt = sub.add_parser("app-db-teardown", parents=[common],
-        help="Remove tracking table and stored function")
-    p_adbt.add_argument("-n", "--node", required=True, help="Database node name")
+        help="删除追踪表与存储函数")
+    p_adbt.add_argument("-n", "--node", required=True, help="数据库节点名称")
 
     # jtl-reconcile — JMeter 结果文件对账
     p_jr = sub.add_parser("jtl-reconcile", parents=[common],
         help="把 JMeter 的 .jtl 结果与数据库实际状态对账")
-    p_jr.add_argument("-n", "--node", required=True, help="Database node name")
-    p_jr.add_argument("--jtl", required=True, help="JMeter 结果文件路径 (.jtl/.csv)")
+    p_jr.add_argument("-n", "--node", required=True, help="数据库节点名称")
+    p_jr.add_argument("--jtl", required=True, help="JMeter 结果文件路径（.jtl/.csv）")
     p_jr.add_argument("--batch-id", default=None,
                       help="只对账指定批次的追踪记录（默认全部）")
     p_jr.add_argument("--request-id-column", default=None,
@@ -1270,41 +1303,44 @@ Examples:
                       help="跳过「数据库中有、追踪表中没有」的反向扫描")
 
     # rpo-plant
-    p_rp = sub.add_parser("rpo-plant", parents=[common], help="Plant RPO markers before fault event")
-    p_rp.add_argument("-n", "--node", required=True, help="Database node name")
+    p_rp = sub.add_parser("rpo-plant", parents=[common], help="故障前植入 RPO 探针")
+    p_rp.add_argument("-n", "--node", required=True, help="数据库节点名称")
     p_rp.add_argument("-t", "--tables", default=None,
-                      help="Comma-separated list of tables to track")
+                      help="逗号分隔的待跟踪表名")
     p_rp.add_argument("--marker-count", type=int, default=10,
-                      help="Number of replication-probe markers planted for "
-                           "the batch (default: 10)")
+                      help="本批次植入的复制流探针数量（默认：10）")
 
     # rpo-check
-    p_rc = sub.add_parser("rpo-check", parents=[common], help="Check RPO data loss after fault recovery")
-    p_rc.add_argument("-n", "--node", required=True, help="Database node name")
-    p_rc.add_argument("-bid", "--batch-id", required=True, help="Batch ID from rpo-plant")
+    p_rc = sub.add_parser("rpo-check", parents=[common], help="故障恢复后检查 RPO 数据丢失")
+    p_rc.add_argument("-n", "--node", required=True, help="数据库节点名称")
+    p_rc.add_argument("-bid", "--batch-id", required=True, help="rpo-plant 返回的批次 ID")
     p_rc.add_argument("--teardown", action="store_true",
-                      help="Drop RPO tracking tables after check")
+                      help="检查完成后删除 RPO 追踪表")
 
     # gen-data
-    p_gd = sub.add_parser("gen-data", parents=[common], help="Generate test data on a node")
-    p_gd.add_argument("-n", "--node", required=True, help="Database node name")
-    p_gd.add_argument("--accounts", type=int, default=1000)
-    p_gd.add_argument("--products", type=int, default=200)
-    p_gd.add_argument("--orders", type=int, default=5000)
-    p_gd.add_argument("--transactions", type=int, default=10000)
-    p_gd.add_argument("--teardown", action="store_true", help="Drop generated tables")
-    p_gd.add_argument("--truncate", action="store_true", help="Truncate tables before generating")
+    p_gd = sub.add_parser("gen-data", parents=[common], help="在节点上生成测试数据")
+    p_gd.add_argument("-n", "--node", required=True, help="数据库节点名称")
+    p_gd.add_argument("--accounts", type=int, default=1000,
+                      help="accounts 表行数（默认：1000）")
+    p_gd.add_argument("--products", type=int, default=200,
+                      help="products 表行数（默认：200）")
+    p_gd.add_argument("--orders", type=int, default=5000,
+                      help="orders 表行数（默认：5000）")
+    p_gd.add_argument("--transactions", type=int, default=10000,
+                      help="transactions 表行数（默认：10000）")
+    p_gd.add_argument("--teardown", action="store_true", help="删除生成的测试表")
+    p_gd.add_argument("--truncate", action="store_true", help="生成前清空测试表")
 
     # run-workload
-    p_rw = sub.add_parser("run-workload", parents=[common], help="Run custom workload from YAML file")
-    p_rw.add_argument("-n", "--node", required=True, help="Database node name")
-    p_rw.add_argument("-w", "--workload", required=True, help="Path to workload YAML file")
+    p_rw = sub.add_parser("run-workload", parents=[common], help="按 YAML 文件执行自定义业务负载")
+    p_rw.add_argument("-n", "--node", required=True, help="数据库节点名称")
+    p_rw.add_argument("-w", "--workload", required=True, help="业务负载 YAML 文件路径")
 
     # schema-compare — 表结构对比（pgdiff 外部工具）
     p_scp = sub.add_parser("schema-compare", parents=[common],
         help="对比两节点的 schema 差异（pgdiff 外部工具）")
-    p_scp.add_argument("-a", "--node-a", required=True, help="Source node name")
-    p_scp.add_argument("-b", "--node-b", required=True, help="Target node name")
+    p_scp.add_argument("-a", "--node-a", required=True, help="源节点名称")
+    p_scp.add_argument("-b", "--node-b", required=True, help="目标节点名称")
     p_scp.add_argument("--schemas", default=None,
                        help="schema 名称（pgdiff 一次只对比一个；不填则对比全部非系统 schema）")
     p_scp.add_argument("--schema-type", default="ALL",
@@ -1318,10 +1354,10 @@ Examples:
                        help="只检查指定节点，逗号分隔（默认全部）")
 
     # list-backends
-    sub.add_parser("list-backends", parents=[common], help="List available comparison backends")
+    sub.add_parser("list-backends", parents=[common], help="列出可用的对比引擎")
 
     # schedule
-    p_sc = sub.add_parser("schedule", parents=[common], help="Run a subcommand on a schedule")
+    p_sc = sub.add_parser("schedule", parents=[common], help="定时循环执行子命令")
     p_sc.add_argument("--interval", type=int, default=None,
                       help="巡检间隔秒数（默认取 config 的 schedule.interval）")
     p_sc.add_argument("--report-dir", default=None,
@@ -1331,12 +1367,27 @@ Examples:
     p_sc.add_argument("--rounds", type=int, default=0,
                       help="最多执行 N 轮后停止（0=不限）")
     p_sc.add_argument("sub_args", nargs=argparse.REMAINDER,
-                      help="Subcommand and its arguments (after --)")
+                      help="子命令及其参数（写在 -- 之后）")
 
     # init-config
-    p_ic = sub.add_parser("init-config", parents=[common], help="Generate a config file template")
-    p_ic.add_argument("--path", default="config.yaml", help="Output path")
-    p_ic.add_argument("--force", action="store_true", help="Overwrite existing file")
+    p_ic = sub.add_parser("init-config", parents=[common], help="生成配置文件模板")
+    p_ic.add_argument("--path", default="config.yaml", help="输出路径")
+    p_ic.add_argument("--force", action="store_true", help="覆盖已存在的文件")
+
+    # argparse 自动生成的 "-h, --help" 与分组标题是英文，这里统一改成中文。
+    def _localize_argparse_text(container):
+        for action in container._actions:
+            if isinstance(action, argparse._HelpAction):
+                action.help = "显示帮助信息并退出"
+            elif isinstance(action, argparse._SubParsersAction):
+                for child in action.choices.values():
+                    _localize_argparse_text(child)
+        if hasattr(container, "_optionals"):
+            container._optionals.title = "可选参数"
+        if hasattr(container, "_positionals"):
+            container._positionals.title = "位置参数"
+
+    _localize_argparse_text(parser)
 
     return parser
 

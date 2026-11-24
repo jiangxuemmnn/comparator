@@ -3,12 +3,12 @@
 ## 环境要求
 
 - Python 3.11+
-- Kingbase（Oracle / PostgreSQL / MySQL / SQLServer 任一兼容模式）或 PostgreSQL
+- Kingbase（Oracle / PostgreSQL / MySQL / SQLServer 任一兼容模式）
 - 操作系统：Linux
 
 ## Kingbase 兼容模式
 
-四种模式（Oracle / PostgreSQL / MySQL / SQLServer）均已完成实测，命令用法完全相同，
+四种模式（Oracle / PostgreSQL / MySQL / SQLServer）命令用法完全相同，
 差异只在内部实现。工具会在连接时自动探测数据库模式，不需要额外配置。
 
 | 能力 | oracle | mysql | sqlserver | pg |
@@ -27,6 +27,16 @@
 2. 该模式不返回运行时错误的详细信息（只给数字错误码）。工具会检测到失败
    并报错，但错误原因需要结合数据库日志排查。
 
+## 部署形态与适用范围
+
+| 部署形态 | 适用能力 | 一致性判定限制 |
+|---|---|---|
+| 单机 | app-db、JTL 对账、RPO 行数/主键守恒、workload | 没有跨节点复制可比较；RPO 复制流探针不适用 |
+| RWC 主备 | 全部能力 | LSN 追平、变更计数与静默窗口适用 |
+| RAC / 多主 | 节点数据对比、app-db 等通用能力 | LSN 与复制流探针不适用；多主下最高置信级别为 `snapshot` |
+
+每次运行比较的是各节点配置中的同一个 `dbname`；需要检查多个数据库时，请分别运行。
+
 ## 安装（内网环境可用）
 
 内置的 `checksum` 与 `native` 两种引擎不需要任何外部工具。
@@ -38,11 +48,14 @@ pip download -d ./offline_pkgs -r requirements.txt \
     --python-version 311 \
     --only-binary=:all:
 
-# 2. 将整个 comparator 目录 + offline_pkgs 拷到内网机器
+# 2. 将 cli.py、core/、backends/、utils/、workload/、examples/、
+    config.yaml.example、requirements.txt、USAGE.md、ARCHITECTURE.md
+    和 offline_pkgs/ 拷到内网机器。
+    不要携带本地 config.yaml、日志、缓存目录或各轮测试目录。
 
-#    离线包必须与目标机的 Python 版本和平台一致。本仓库 offline_pkgs/
-#    内是 cp311（Python 3.11）+ manylinux2014_x86_64 的 wheel。
-#    目标机版本不同时，用相同的 --python-version / --platform 重新下载。
+    离线包必须与目标机的 Python 版本和平台一致。本仓库 offline_pkgs/
+    内是 cp311（Python 3.11）+ manylinux2014_x86_64 的 wheel。
+    目标机版本不同时，用相同的 --python-version / --platform 重新下载。
 
 # 3. 在内网机器上离线安装
 pip install --no-index --find-links=./offline_pkgs -r requirements.txt
@@ -65,7 +78,7 @@ python cli.py -c config.yaml check-config
 python cli.py -c config.yaml gen-data -n node1 --accounts 5000
 
 # 5. 对比（一主两备一次比完）
-python cli.py -c config.yaml node-compare --nodes node1,node2,node3
+python cli.py -c config.yaml node-compare --nodes node1,node2
 ```
 
 ---
@@ -76,7 +89,6 @@ python cli.py -c config.yaml node-compare --nodes node1,node2,node3
 
 工具对节点数量**没有上限**，只要求至少 2 个。主机数量、是否一主多备、
 备库有几个都不影响；节点只需在 `config.yaml` 的 `databases` 下各配一项。
-实测过 2 / 3 / 4 / 5 个节点，命令行与输出形式一致。
 
 矩阵模式每个节点只扫描一次，所以节点越多相对收益越大（N 个节点是 N 次扫描，
 逐对比则是 N×(N-1) 次）。
@@ -125,6 +137,8 @@ python cli.py -c config.yaml node-compare --nodes node1,node2,node3 --primary no
 
 **单个节点失联不会让整批结果变成"不一致"**：失联节点标记为 `UNREACH`、不参与表决，其影响的表结论降级为 `INCONCLUSIVE`。任何时刻单节点失败都会先重试 2 次。
 
+指定的 schema 不存在时，工具返回 `INCONCLUSIVE`（退出码 2），不会把“0 张表”当作一致性通过。schema 存在但排除规则导致 0 张表时，会明确提示未选择到任何表，使用前应核对范围配置。
+
 ### 1.3 对比引擎
 
 ```bash
@@ -171,7 +185,7 @@ python cli.py -c config.yaml schema-compare -a node1 -b node2 --schema-type TABL
 python cli.py -c config.yaml list-backends   # 列出全部引擎及其可用性
 ```
 
-### 1.4 差异定位
+### 1.5 差异定位
 
 `checksum` 引擎在报告差异块的同时，会把块内的行逐行比对，直接给出：
 
@@ -226,7 +240,7 @@ python cli.py -c config.yaml node-compare -a node1 -b node2 \
     --exclude-tables 'tmp_*' --exclude-schemas 'tmp_*' --exclude-databases 'archive_*'
 ```
 
-### 2.3 一个容易踩的坑（已修复）
+### 2.3 显式指定表时的排除规则
 
 排除规则**在显式指定 `-t` 时同样生效**。也就是说：
 
@@ -234,7 +248,7 @@ python cli.py -c config.yaml node-compare -a node1 -b node2 \
 python cli.py -c config.yaml node-compare -a node1 -b node2 -t accounts,tmp_x
 ```
 
-其中 `tmp_x` 若命中排除规则，会被跳过。旧版本在这种情况下会忽略排除规则，把临时表也一并比对。
+其中 `tmp_x` 若命中排除规则，会被跳过。
 
 ### 2.4 工具自用表的处理
 
@@ -300,7 +314,7 @@ consistency:
 
 | 场景 | 工具输出 |
 |---|---|
-| 表无主键 | `确定性: 无（无主键，仅行数比对；行数相同不代表内容相同）` |
+| 表无主键 | `INCONCLUSIVE`；只比较行数，行数相同不代表内容相同 |
 | 主键非单调（UUID / 随机） | 分块仍正确，但水位线不适用 |
 | 复合主键 | 水位线不适用 |
 | 业务持续写入，未等到静默窗口 | `置信级别: snapshot`，并说明 UPDATE/DELETE 的差异无法与复制延迟区分 |
@@ -316,24 +330,17 @@ consistency:
 
 ## 四、应用-DB 一致性校验（JMeter 集成）
 
-### 4.1 为什么原方案会错位
+### 4.1 为什么需要同事务追踪
 
-旧方案 `业务 SQL → PostProcessor → sp_track_write` 中，业务写入与追踪写入是**两个独立事务**（JDBC 默认 autocommit），中间有一个故障可以插进去的缝：
+业务写入与追踪记录必须放在**同一个数据库事务**中。若两者分开提交，中间的故障窗口会让追踪表与业务表互相错位，形成“有追踪但业务未落库”或“业务已落库但无追踪”。
 
-| 时序 | 业务 | 追踪记录 | 工具判断 | 真相 |
-|---|---|---|---|---|
-| 业务提交 → 故障 → 追踪未写 | 已落库 | 缺失 | 静默通过 | 数据一致，虚惊 |
-| 业务未提交 → 追踪却写了 | 未落库 | 有 | **误报"数据丢失"** | 数据一致，误判 |
-| 客户端整体崩溃 | 可能已落库 | 整批缺失 | 静默通过 | 客户端记录 < DB |
-
-**关键澄清：PostProcessor 不是独立线程。** 它在当前业务线程内、Sampler 之后顺序执行，并且复用同一个 JDBC Connection Configuration 的连接（JMeter 的连接池按线程分配）。所以"业务线程和追踪线程分开"并没有发生——真正的问题是 **autocommit 开着**。
+PostProcessor 与业务 Sampler 在同一个线程中顺序执行，并复用同一个连接池连接。因此关键是把 JDBC `autocommit` 设为 `false`，而不是增加额外线程。
 
 ### 4.2 改造方式（业务 SQL 一行都不用改）
 
-**先澄清一个容易写错的点：JMeter 没有叫 "JDBC PostProcessor" 的元件。**
-后置处理器里只有 JSR223 / 正则提取 / JSON 提取等，没有 JDBC。要在业务 SQL
-之后写追踪记录，用**第二个 JDBC Request Sampler**（或 JSR223 PostProcessor
-直接调 JDBC API）。下面的写法是实测通过的。
+追踪写入可使用第二个 JDBC Request Sampler（随业务请求顺序执行），也可使用
+JDBC PostProcessor。两种方式都必须与业务 SQL 共用连接、处于同一事务，并在最后统一提交。
+随附示例采用三个 JDBC Request Sampler。
 
 一个线程内按顺序放三个 Sampler，共用同一个 JDBC 连接：
 
@@ -350,23 +357,21 @@ Thread Group
 这样业务变更与追踪记录**在同一个事务里**，要么都成功要么都失败。业务 SQL 的
 定制能力完全保留：JMeter 变量、函数、参数化、任意 SQL，一切照旧。
 
-**两个实测踩过的坑：**
+**两个配置注意事项：**
 
 1. **`REQ_ID` 必须挂在业务 Sampler 下面，不能放在线程组层级。**
    放在线程组上的 PreProcessor 会在**每个 Sampler 之前**都执行一次，
    结果业务 SQL 用 ID `A`、追踪写入用重新生成的 ID `B`，两者永远对不上
-   （实测表现为 `app-db-verify` 全部报 Missing）。
+   否则业务 SQL 与追踪记录会使用不同的 ID，校验时无法对应。
 2. **`row_data` 必须与业务 SQL 实际写入的值一致。** 追踪记录里的值是
-   "应用声称写了什么"，不是"随便填什么"。实测中把 `v` 写死为 1，
-   而业务写入用的是随机值，10 条记录全部判为 mismatch。
+   "应用声称写了什么"，不是"随便填什么"。若追踪值与业务实际写入不一致，
+   校验会判为 mismatch。
 
-可直接使用的模板见 `examples/jmeter_tracking.jmx`（已在 oracle 模式下实测：
-2 线程 × 5 循环，10 条业务写入、10 条追踪记录、校验全部通过、JTL 对账四象限正确）。
+可直接使用的模板见 `examples/jmeter_tracking.jmx`。
 
 **sqlserver 模式（重要限制）**：把 `track write` 换成 `app-db-setup` 打印的普通 INSERT，
 但这只能在 JDBC `autocommit=true` 下工作：该模式的 Kingbase JDBC 驱动在
-`autocommit=false` 时同样会发送裸 `BEGIN`，被服务端拒绝（实测报
-`syntax error at end of input`）。因此**业务写入与追踪记录无法放在同一事务内**，
+`autocommit=false` 时同样会发送裸 `BEGIN`，被服务端拒绝。因此**业务写入与追踪记录无法放在同一事务内**，
 只能分事务提交，故障窗口重新出现，不能用于严格的撕裂事务判定。
 
 ### 4.3 使用步骤
@@ -415,8 +420,8 @@ INSERT INTO public._app_db_tracking
 VALUES (?, ?, ?, ?, ?, ?, ?)
 ```
 
-其余用法完全相同（同样放在业务 SQL 之后、同一事务内、最后统一提交）。
-其它三种模式仍然使用 `sp_track_write`，两者行为一致。
+其余三种模式使用 `sp_track_write`，业务写入与追踪记录放在同一事务内。
+sqlserver 模式改用上面的普通 INSERT，并只能使用 `autocommit=true` 分事务提交。
 
 ### 4.4 撕裂事务检测
 
@@ -450,7 +455,7 @@ VALUES (?, ?, ?, ?, ?, ?, ?)
 
 ### 5.2 对账
 
-前提：JMeter 为每个请求生成唯一 `REQ_ID`，既写入 JTL（`sample_variables=REQ_ID`），也作为 `p_request_id` 传给 `sp_track_write`。
+前提：JTL 使用 **CSV 格式**，包含 `success` 列；JMeter 为每个请求生成唯一 `REQ_ID`，既写入 JTL（`sample_variables=REQ_ID`），也作为 `p_request_id` 传给 `sp_track_write`。XML 格式 JTL 暂不支持。
 
 ```bash
 python cli.py -c config.yaml jtl-reconcile -n node1 --jtl results.jtl
@@ -540,7 +545,7 @@ python cli.py -c config.yaml rpo-check -n node1 -bid <batch_id> --teardown
 
 **工具无法区分「业务正常删除的行」与「故障丢失的行」。** 行数减少既可能是故障导致，也可能是应用自己删了数据。服务端没有任何信息能把两者分开——唯一可靠的区分手段是应用侧记录（即第四节的应用-DB 追踪模式）。
 
-旧版本用 `generate_series` 扫描主键空洞，那个做法有两个致命问题，已移除：它会把每一次正常删除、每一次序列跳号（`nextval` 回滚后不回收）都报成数据丢失；而且若主键从一亿开始，它会先生成一亿行再关联查询。
+`--marker-count` 必须大于等于 1。批次存在但探针全部缺失时，复制流验证直接失败，不会把 `0/0` 当作无丢失。`rpo-check` 为只读操作，可在主库或备库执行；`rpo-plant` 和 `--teardown` 需要可写节点。
 
 ---
 
@@ -548,16 +553,13 @@ python cli.py -c config.yaml rpo-check -n node1 -bid <batch_id> --teardown
 
 ```bash
 # 每 5 分钟巡检一次（间隔也可写在 config 的 schedule.interval）
-python cli.py -c config.yaml schedule --interval 300 -- \
-    node-compare --nodes node1,node2,node3
+python cli.py -c config.yaml schedule --interval 300 node-compare --nodes node1,node2,node3
 
 # 连续 3 轮结果一致即判定收敛并停止
-python cli.py -c config.yaml schedule --interval 60 --converge 3 -- \
-    node-compare --nodes node1,node2,node3
+python cli.py -c config.yaml schedule --interval 60 --converge 3 node-compare --nodes node1,node2,node3
 
 # 最多跑 10 轮
-python cli.py -c config.yaml schedule --interval 60 --rounds 10 -- \
-    node-compare --nodes node1,node2,node3 -f json
+python cli.py -c config.yaml schedule --interval 60 --rounds 10 node-compare --nodes node1,node2,node3 -f json
 ```
 
 | 参数 | 说明 |
@@ -774,7 +776,7 @@ python cli.py -c config.yaml node-compare --nodes node1,node2,node3 --primary no
 A：不需要。内置引擎不依赖任何外部工具，只需 `psycopg2`、`pyyaml`、`tabulate` 三个包，可离线安装。
 
 **Q：支持 Kingbase 的哪些兼容模式？**
-A：Oracle / PostgreSQL / MySQL / SQLServer 四种都支持。工具不按模式名做判断，而是**直接探测数据库的实际能力**（LSN 函数是否可用、变更计数器是否可读、时间戳列是否存在等），因此小版本差异不会导致误判。
+A：Oracle / PostgreSQL / MySQL / SQLServer 四种都支持。工具在连接时探测 `database_mode`，并检查 LSN 函数、变更计数器等实际能力；sqlserver 模式会使用专门的连接、游标与追踪写入适配。
 
 **Q：一主两备怎么对比？能支持更多节点吗？**
 A：`python cli.py -c config.yaml node-compare --nodes node1,node2,node3`。工具会直接指出哪个节点是异类。

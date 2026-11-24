@@ -75,20 +75,27 @@ class RPOChecker:
     """
 
     def __init__(self, pool: DatabasePool, node: str, schema: str = "public",
-                 config: dict = None):
+                 config: dict = None, ensure_tables: bool = True,
+                 business_schema: str = None):
         self.pool = pool
         self.node = node
+        # `schema` owns only the tool's marker/snapshot tables. Business
+        # tables stay in comparison.schema unless --schema overrides both.
         self.schema = schema
+        self.business_schema = business_schema or schema
         self.matcher = build_matcher(config or {}, node=node) if config is not None else None
-        self._ensure_tables()
+        # Read-only checks must not issue DDL: on a standby even
+        # CREATE TABLE IF NOT EXISTS is rejected.
+        if ensure_tables:
+            self._ensure_tables()
 
     def _select_tables(self, tables):
         """Resolve the table list to snapshot, honouring scope and tool tables."""
         if tables is None:
-            tables = self.pool.get_tables(self.node, self.schema)
+            tables = self.pool.get_tables(self.node, self.business_schema)
             if self.matcher is not None:
                 dbname = self.pool.get_database_name(self.node)
-                tables = self.matcher.filter_tables(dbname, self.schema, tables)
+                tables = self.matcher.filter_tables(dbname, self.business_schema, tables)
         return [t for t in tables if t not in TOOL_TABLES]
 
     def _ensure_tables(self):
@@ -120,6 +127,8 @@ class RPOChecker:
           report attribute loss to the wrong place.
         """
         batch_id = uuid.uuid4().hex[:16]
+        if marker_count < 1:
+            raise ValueError("marker_count 必须大于等于 1，否则无法进行复制流探针检测")
         tables = self._select_tables(tables)
 
         # Validate every table before writing anything: a typo halfway
@@ -127,12 +136,12 @@ class RPOChecker:
         # batch id printed and no way to clean it up.
         for table in tables:
             try:
-                self.pool.resolve_table(self.node, self.schema, table)
+                self.pool.resolve_table(self.node, self.business_schema, table)
             except Exception as e:
                 raise ValueError("表 %s 不存在或不可读取: %s" % (table, e))
 
         for table in tables:
-            count = self.pool.get_row_count(self.node, self.schema, table)
+            count = self.pool.get_row_count(self.node, self.business_schema, table)
 
             # MAX(pk) is stored in a BIGINT column (`max_id`), so it is only
             # meaningful for integer keys. A varchar or uuid key makes that
@@ -141,12 +150,12 @@ class RPOChecker:
             # Such tables simply skip the max-key regression check; the row
             # count still covers them.
             max_id = None
-            pk_cols = self.pool.get_primary_key(self.node, self.schema, table)
+            pk_cols = self.pool.get_primary_key(self.node, self.business_schema, table)
             if pk_cols and len(pk_cols) == 1:
                 pk_type = ""
                 try:
                     for col in self.pool.get_column_info(
-                            self.node, self.schema, table):
+                            self.node, self.business_schema, table):
                         if col["name"] == pk_cols[0]:
                             pk_type = (col.get("type") or "").lower()
                             break
@@ -158,7 +167,7 @@ class RPOChecker:
                             self.node,
                             "SELECT MAX(%s) FROM %s.%s" % (
                                 _quote_ident(pk_cols[0]),
-                                _quote_ident(self.schema),
+                                _quote_ident(self.business_schema),
                                 _quote_ident(table)),
                         )
                         value = rows[0][0] if rows else None
@@ -221,6 +230,23 @@ class RPOChecker:
             "ORDER BY marker_id" % self.schema,
             (batch_id,),
         )
+
+        # No surviving marker is not "0/0 OK": with the snapshots present,
+        # the batch did exist, so this means every probe is gone (or none was
+        # planted). There is no surviving total to compare against, and the
+        # replication-stream check must fail rather than report no loss.
+        if not markers:
+            return {
+                "batch_id": batch_id,
+                "total": 0,
+                "found": 0,
+                "missing": 0,
+                "missing_details": [],
+                "missing_seqs": [],
+                "success": False,
+                "note": ("该批次没有任何存活探针：探针已全部丢失或未成功植入，"
+                         "复制流验证失败，不能据此判定无数据丢失"),
+            }
 
         # The denominator is the number PLANTED, read back from the markers
         # that survived, not the number currently present. Taking it from
@@ -312,7 +338,7 @@ class RPOChecker:
             old_max = snap["max_id"]
 
             try:
-                new_count = self.pool.get_row_count(self.node, self.schema, table)
+                new_count = self.pool.get_row_count(self.node, self.business_schema, table)
             except Exception as e:
                 results.append({"table": table, "error": str(e),
                                 "status": "UNKNOWN"})
@@ -328,14 +354,14 @@ class RPOChecker:
                 "status": "ok",
             }
 
-            pk_cols = self.pool.get_primary_key(self.node, self.schema, table)
+            pk_cols = self.pool.get_primary_key(self.node, self.business_schema, table)
             if old_max is not None and pk_cols and len(pk_cols) == 1:
                 try:
                     rows = self.pool.execute(
                         self.node,
                         "SELECT MAX(%s) FROM %s.%s" % (
                             _quote_ident(pk_cols[0]),
-                            _quote_ident(self.schema),
+                            _quote_ident(self.business_schema),
                             _quote_ident(table)),
                     )
                     new_max = rows[0][0] if rows else None

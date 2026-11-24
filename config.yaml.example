@@ -29,27 +29,27 @@ databases:
   node1:
     host: 192.168.1.101           # 数据库服务器 IP 或主机名
     port: 54321                   # Kingbase 默认 54321，PostgreSQL 默认 5432
-    dbname: testdb                # 数据库名
+    dbname: kingbase              # 数据库名
     user: system                  # 用户名
-    password: "CHANGE_ME"         # 密码（特殊字符请用引号括起来）
+    password: "12345678ab"        # 密码（特殊字符请用引号括起来）
     connect_timeout: 10           # 连接超时秒数
 
   # ---- 节点2 ----
   node2:
     host: 192.168.1.102
     port: 54321
-    dbname: testdb
+    dbname: kingbase
     user: system
-    password: "CHANGE_ME"
+    password: "12345678ab"
     connect_timeout: 10
 
   # ---- 更多节点按需添加 ----
   # node3:
   #   host: 192.168.1.103
   #   port: 54321
-  #   dbname: testdb
+  #   dbname: kingbase
   #   user: system
-  #   password: "CHANGE_ME"
+  #   password: "12345678ab"
   #   connect_timeout: 10
 
 # ==============================================================================
@@ -59,10 +59,10 @@ databases:
 comparison:
 
   # ---- 默认 schema ----
-  #  未配置 scopes 时生效；配了 scopes 后以 scopes 为准。
+  #  scopes 未配置或未覆盖当前库时，以此作为默认 schema 白名单。
   schema: public
 
-  # ---- 对比范围（旧字段，等价于 scopes 里的 exclude_tables）----
+  # ---- 工具自用表默认排除（无需在 scopes 中重复配置）----
   tables: []
   exclude_tables:
     - _rpo_markers
@@ -156,6 +156,7 @@ consistency:
 # ==============================================================================
 
 rpo:
+  # 工具探针/快照表的 schema；业务表仍使用 comparison.schema
   marker_schema: public
 
 # ==============================================================================
@@ -163,6 +164,7 @@ rpo:
 # ==============================================================================
 
 workload:
+  # 作为 workload YAML 未提供对应字段时的默认值；YAML 中同名字段优先
   concurrency: 10
   duration: 300
 

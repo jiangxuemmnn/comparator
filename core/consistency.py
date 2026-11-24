@@ -107,6 +107,7 @@ class ConsistencySession:
             "lsn": False,
             "change_counter": False,
             "standbys": [],
+            "primaries": [],
             "primary": None,
             "error": None,
         }
@@ -117,6 +118,7 @@ class ConsistencySession:
                         caps["standbys"].append(n)
                 else:
                     if self.pool.current_wal_lsn(n) is not None:
+                        caps["primaries"].append(n)
                         caps["primary"] = n
             caps["lsn"] = bool(caps["primary"]) and bool(caps["standbys"])
             self.counter_node = caps["primary"] or self.base
@@ -130,6 +132,10 @@ class ConsistencySession:
             self.notes.append(
                 "变更计数取自主库 %s（基准节点 %s 为备库，其统计不反映"
                 "经 WAL 复制的写入）" % (caps["primary"], self.base))
+        if len(caps.get("primaries") or []) > 1:
+            self.notes.append(
+                "检测到多个主节点（多主/RAC）：当前变更计数只覆盖单个主节点，"
+                "无法证明其他主节点无写入，本轮最高置信级别限制为 snapshot")
         if not caps["lsn"] and caps["standbys"]:
             self.notes.append("缺少可用的 LSN 函数或没有主库连接，无法确认复制追平状态")
         if not caps["standbys"]:
@@ -275,6 +281,11 @@ class ConsistencySession:
             else:
                 notes.append("环境不提供读取期间的无写入证据，"
                              "结论仅依据开始前的静默窗口")
+
+        if len(self.capabilities.get("primaries") or []) > 1 and confidence == DETERMINISTIC:
+            confidence = SNAPSHOT
+            notes.append("多主/RAC 下无法确认其他主节点在读取期间无写入，"
+                         "本轮不给出 deterministic 结论")
 
         return {
             "mode": mode,

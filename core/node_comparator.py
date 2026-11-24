@@ -50,6 +50,14 @@ SCHEMA_BACKENDS = {
 PAIRWISE_ONLY = ("pg_comparator", "data_diff", "pgdiff")
 
 
+def _validate_schema(pool, node, schema):
+    """A mistyped schema must not turn into a zero-table PASS."""
+    if schema and schema not in pool.get_schemas(node):
+        raise ValueError(
+            "Schema '%s' 在节点 '%s' 上不存在。请检查 --schema / comparison.schema"
+            % (schema, node))
+
+
 def list_backends() -> dict:
     """List every backend the tool can drive, with availability."""
     from backends.pgdiff import check_pgdiff_installed
@@ -195,6 +203,7 @@ def run_node_comparison(pool: DatabasePool, config: dict,
     parallel = cmp_cfg.get("parallel", 4)
     matcher = build_matcher(config, args, node=node_a,
                             schema_override=schema if schema_explicit else None)
+    _validate_schema(pool, node_a, schema)
 
     if tables:
         candidates = _split_qualified(tables, schema)
@@ -347,6 +356,9 @@ def run_multi_node_comparison(pool: DatabasePool, config: dict, nodes: list,
         raise ValueError(
             "基准节点 %s 不在节点列表中（%s）" % (primary, ", ".join(nodes)))
     base = primary or nodes[0]
+    if len(set(nodes)) != len(nodes):
+        raise ValueError("节点列表存在重复：%s" % ", ".join(nodes))
+    _validate_schema(pool, base, schema)
     matcher = build_matcher(config, args, node=base,
                             schema_override=schema if schema_explicit else None)
 
@@ -368,6 +380,7 @@ def run_multi_node_comparison(pool: DatabasePool, config: dict, nodes: list,
             schema_override=schema if schema_explicit else None)
 
     if not pairs:
+        logger.warning("未选择到任何表（0 tables）；请确认 schema 与排除规则是否符合预期")
         return {
             "success": True, "conclusion": "CONSISTENT", "exit_code": 0,
             "backend": backend, "mode": "primary" if primary else "matrix-vote",

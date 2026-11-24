@@ -3,11 +3,13 @@ config.yaml
 # 工作笔记，含测试环境的明文服务器口令，不要提交
 Prompt.md
 Prompt_test.md
+Prompt_edit.md
 
 # 个人/工具产生的目录，不纳入版本管理
 .workbuddy/
 doc/
 kimi/
+deepseek_test/
 
 __pycache__/
 *.pyc
