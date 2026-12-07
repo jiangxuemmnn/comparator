@@ -384,7 +384,7 @@ def cmd_app_db_setup(args, config, pool):
     print()
 
     if info.get("function"):
-        print("JMeter JDBC PostProcessor SQL:")
+        print("JMeter JDBC Request Sampler SQL:")
         print("  SELECT %s.sp_track_write(" % schema)
         print("      '${batchId}',")
         print("      'INSERT',")

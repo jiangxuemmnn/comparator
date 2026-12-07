@@ -2,24 +2,61 @@
 <!--
   应用-DB 追踪的最小可用 JMeter 测试计划（JMeter 5.5 实测通过）。
 
-  结构（三条 JDBC Request 共用同一个连接、同一个事务）：
-    1. business INSERT   —— 换成你自己的业务 SQL
+  ============================ 怎么连库 ============================
+  两种方式，靠"启用 / 禁用"切换。两个 JDBC Connection Configuration 的
+  dataSource 都叫 kb，同一时刻只启用一个（和 testchaos.jmx 的做法一致）。
+
+    A. conf 模式（默认启用）—— 连接串走 Kingbase 的 ConfigurePath：
+         jdbc:kingbase8:${KB_DBNAME}?ConfigurePath=${KB_CONF}
+       要换机器 / 换库：改 KB_CONF 指向的那个 .conf（默认 bin/jdbc4.conf），
+       在 conf 里改 HOST / PORT / DBNAME / user / password。
+       注意 conf 模式下列表里的 KB_DBNAME 只是占位，库名以 conf 的 DBNAME 为准，
+       两边保持一致最省事。
+       相对路径以 JMeter 启动目录为准（一般就是 bin/）；从别处启动请写绝对路径。
+
+    B. url 模式（默认禁用）—— 不用配置文件，IP 直接写在测试计划里：
+         jdbc:kingbase8://${KB_HOST}:${KB_PORT}/${KB_DBNAME}
+       用法：在 GUI 里把 B 勾选、把 A 取消勾选，然后改下面 KB_HOST / KB_PORT。
+
+  所有可改参数都集中在 Test Plan 顶部的"用户定义的变量"里，也可以命令行覆盖：
+    jmeter -n -t jmeter_tracking.jmx -l result.jtl -j run.log \
+           -JKB_CONF=jdbc4.conf -JBATCH=my_batch                       # conf 模式
+    jmeter -n -t jmeter_tracking.jmx -l result.jtl -j run.log \
+           -JKB_HOST=10.12.9.153 -JKB_PORT=53261 -JKB_DBNAME=bizdb -JBATCH=my_batch
+
+  ========================== 追踪计划的结构 ==========================
+  三条 JDBC Request 顺序执行：
+    1. business INSERT   —— 换成你自己的业务 SQL（改 ①②③ 三处要一起改）
        └── JSR223 PreProcessor：每个请求生成一次 REQ_ID
     2. track write       —— 调用 sp_track_write 记录本次写入
     3. commit            —— 提交整个事务
 
+  注意：三条 Sampler 写法在单线程、连接池很小时通常能复用同一连接；JMeter
+  不严格保证跨 Sampler 拿到同一条物理连接。高并发场景请优先用
+  jmeter_tracking_tab1_5.jmx 的“一个 JDBC Request 同时做业务和追踪”写法。
+  示例业务表建表语句见 examples/jmeter_tracking.sql。
+
+  其他样例：
+    jmeter_tracking_tab1_5.jmx    多表 tab1~tab5
+    jmeter_tracking_ha67.jmx      serial 主键 + RETURNING + CTE
+    jmeter_tracking_transfer.jmx  存储过程转账
+
   关键点：
-    * JDBC Connection Configuration 的 Autocommit 必须为 false。
     * 生成 REQ_ID 的 PreProcessor 必须挂在业务 Sampler 下面。放在线程组层级
       会在每个 Sampler 前重新执行，导致业务 SQL 与追踪写入用不同的 ID。
     * row_data 必须填写业务实际写入的值，否则校验会判为 mismatch。
+    * 这里刻意没配 checkQuery（testchaos.jmx 里是 select 1）：本计划要求所有
+      语句都在同一个物理连接、同一个事务里，而 jdbc4.conf 开了读写分离
+      （USEDISPATCH=true / readListStrategy=1）时，SELECT 可能被分发到备机，
+      校验 SQL 会让"同事务"这件事失真。要压测连接健康度，请另开脚本。
+    * 用 conf 模式做一致性测试时，建议 conf 里关掉读写分离（USEDISPATCH=false），
+      确保业务写入与追踪写入落在主库的同一个事务里。
+    * 正式压测（大线程数）前把「查看结果树」关掉，避免内存翻车。
+    * 要把 JTL 和数据库对账（jtl-reconcile），启动时加 -Jsample_variables=REQ_ID，
+      或在 user.properties 里写 sample_variables=REQ_ID。
 
-  运行前指定连接信息（也可以用 GUI 打开后修改）：
-    jmeter -n -t examples/jmeter_tracking.jmx -l result.jtl \
-           -JKB_URL=jdbc:kingbase8://HOST:PORT/DBNAME \
-           -JKB_USER=system -JKB_PASSWORD=*** -JBATCH=my_batch
-
-  sqlserver 兼容模式：把第 2 步换成 app-db-setup 打印的普通 INSERT。
+  sqlserver 兼容模式：把第 2 步换成 app-db-setup 打印的普通 INSERT，
+  并把连接改成 autocommit=true。
 -->
 <jmeterTestPlan version="1.2" properties="5.0" jmeter="5.5">
   <hashTree>
@@ -28,18 +65,55 @@
       <boolProp name="TestPlan.functional_mode">false</boolProp>
       <boolProp name="TestPlan.tearDown_on_shutdown">true</boolProp>
       <boolProp name="TestPlan.serialize_threadgroups">false</boolProp>
-      <elementProp name="TestPlan.user_defined_variables" elementType="Arguments" guiclass="ArgumentsPanel" testclass="Arguments" testname="User Defined Variables" enabled="true">
-        <collectionProp name="Arguments.arguments"/>
+      <elementProp name="TestPlan.user_defined_variables" elementType="Arguments" guiclass="ArgumentsPanel" testclass="Arguments" testname="用户定义的变量" enabled="true">
+        <collectionProp name="Arguments.arguments">
+          <elementProp name="KB_CONF" elementType="Argument">
+            <stringProp name="Argument.name">KB_CONF</stringProp>
+            <stringProp name="Argument.value">${__P(KB_CONF,jdbc4.conf)}</stringProp>
+            <stringProp name="Argument.metadata">=</stringProp>
+          </elementProp>
+          <elementProp name="KB_HOST" elementType="Argument">
+            <stringProp name="Argument.name">KB_HOST</stringProp>
+            <stringProp name="Argument.value">${__P(KB_HOST,10.12.9.153)}</stringProp>
+            <stringProp name="Argument.metadata">=</stringProp>
+          </elementProp>
+          <elementProp name="KB_PORT" elementType="Argument">
+            <stringProp name="Argument.name">KB_PORT</stringProp>
+            <stringProp name="Argument.value">${__P(KB_PORT,53261)}</stringProp>
+            <stringProp name="Argument.metadata">=</stringProp>
+          </elementProp>
+          <elementProp name="KB_DBNAME" elementType="Argument">
+            <stringProp name="Argument.name">KB_DBNAME</stringProp>
+            <stringProp name="Argument.value">${__P(KB_DBNAME,test)}</stringProp>
+            <stringProp name="Argument.metadata">=</stringProp>
+          </elementProp>
+          <elementProp name="KB_USER" elementType="Argument">
+            <stringProp name="Argument.name">KB_USER</stringProp>
+            <stringProp name="Argument.value">${__P(KB_USER,system)}</stringProp>
+            <stringProp name="Argument.metadata">=</stringProp>
+          </elementProp>
+          <elementProp name="KB_PASSWORD" elementType="Argument">
+            <stringProp name="Argument.name">KB_PASSWORD</stringProp>
+            <stringProp name="Argument.value">${__P(KB_PASSWORD,12345678ab)}</stringProp>
+            <stringProp name="Argument.metadata">=</stringProp>
+          </elementProp>
+          <elementProp name="BATCH" elementType="Argument">
+            <stringProp name="Argument.name">BATCH</stringProp>
+            <stringProp name="Argument.value">${__P(BATCH,jmeter_test)}</stringProp>
+            <stringProp name="Argument.metadata">=</stringProp>
+          </elementProp>
+        </collectionProp>
       </elementProp>
       <stringProp name="TestPlan.user_define_classpath"></stringProp>
     </TestPlan>
     <hashTree>
-      <JDBCDataSource guiclass="TestBeanGUI" testclass="JDBCDataSource" testname="JDBC Connection Configuration" enabled="true">
+      <!-- ============ A. conf 模式：默认启用 ============ -->
+      <JDBCDataSource guiclass="TestBeanGUI" testclass="JDBCDataSource" testname="Connection · conf 模式（默认启用，改 KB_CONF）" enabled="true">
         <stringProp name="dataSource">kb</stringProp>
-        <stringProp name="dbUrl">${__P(KB_URL,jdbc:kingbase8://127.0.0.1:54321/kingbase)}</stringProp>
+        <stringProp name="dbUrl">jdbc:kingbase8:${KB_DBNAME}?ConfigurePath=${KB_CONF}</stringProp>
         <stringProp name="driver">com.kingbase8.Driver</stringProp>
-        <stringProp name="username">${__P(KB_USER,system)}</stringProp>
-        <stringProp name="password">${__P(KB_PASSWORD,CHANGE_ME)}</stringProp>
+        <stringProp name="username">${KB_USER}</stringProp>
+        <stringProp name="password">${KB_PASSWORD}</stringProp>
         <boolProp name="autocommit">false</boolProp>
         <boolProp name="keepAlive">true</boolProp>
         <boolProp name="preinit">false</boolProp>
@@ -54,6 +128,65 @@
         <stringProp name="poolPreparedStatements"></stringProp>
       </JDBCDataSource>
       <hashTree/>
+      <!-- ============ B. url 模式：要直连 IP 时勾选它、取消勾选 A ============ -->
+      <JDBCDataSource guiclass="TestBeanGUI" testclass="JDBCDataSource" testname="Connection · url 模式（默认禁用，改 KB_HOST/KB_PORT）" enabled="false">
+        <stringProp name="dataSource">kb</stringProp>
+        <stringProp name="dbUrl">jdbc:kingbase8://${KB_HOST}:${KB_PORT}/${KB_DBNAME}</stringProp>
+        <stringProp name="driver">com.kingbase8.Driver</stringProp>
+        <stringProp name="username">${KB_USER}</stringProp>
+        <stringProp name="password">${KB_PASSWORD}</stringProp>
+        <boolProp name="autocommit">false</boolProp>
+        <boolProp name="keepAlive">true</boolProp>
+        <boolProp name="preinit">false</boolProp>
+        <stringProp name="poolMax">4</stringProp>
+        <stringProp name="connectionAge">0</stringProp>
+        <stringProp name="trimInterval">60000</stringProp>
+        <stringProp name="timeout">10000</stringProp>
+        <stringProp name="transactionIsolation">DEFAULT</stringProp>
+        <stringProp name="checkQuery"></stringProp>
+        <stringProp name="connectionProperties"></stringProp>
+        <stringProp name="initQuery"></stringProp>
+        <stringProp name="poolPreparedStatements"></stringProp>
+      </JDBCDataSource>
+      <hashTree/>
+      <!-- ====== 一次性准备：探针表。首次用或没有业务表时勾选本 setUp 线程组跑一次 ====== -->
+      <SetupThreadGroup guiclass="SetupThreadGroupGui" testclass="SetupThreadGroup" testname="prepare（建探针表，默认禁用）" enabled="false">
+        <stringProp name="ThreadGroup.on_sample_error">continue</stringProp>
+        <elementProp name="ThreadGroup.main_controller" elementType="LoopController" guiclass="LoopControlPanel" testclass="LoopController" testname="Loop Controller" enabled="true">
+          <boolProp name="LoopController.continue_forever">false</boolProp>
+          <stringProp name="LoopController.loops">1</stringProp>
+        </elementProp>
+        <stringProp name="ThreadGroup.num_threads">1</stringProp>
+        <stringProp name="ThreadGroup.ramp_time">1</stringProp>
+        <boolProp name="ThreadGroup.scheduler">false</boolProp>
+        <stringProp name="ThreadGroup.duration">0</stringProp>
+        <stringProp name="ThreadGroup.delay">0</stringProp>
+        <boolProp name="ThreadGroup.same_user_on_next_iteration">true</boolProp>
+      </SetupThreadGroup>
+      <hashTree>
+        <JDBCSampler guiclass="TestBeanGUI" testclass="JDBCSampler" testname="create probe table" enabled="true">
+          <stringProp name="dataSource">kb</stringProp>
+          <stringProp name="query">CREATE TABLE IF NOT EXISTS public.jmeter_probe (id varchar(64) PRIMARY KEY, v int)</stringProp>
+          <stringProp name="queryType">Update Statement</stringProp>
+          <stringProp name="queryTimeout">0</stringProp>
+          <stringProp name="resultSetHandler">Store as String</stringProp>
+          <stringProp name="variableNames"></stringProp>
+          <stringProp name="resultVariable"></stringProp>
+          <boolProp name="autocommit">false</boolProp>
+        </JDBCSampler>
+        <hashTree/>
+        <JDBCSampler guiclass="TestBeanGUI" testclass="JDBCSampler" testname="commit (DDL)" enabled="true">
+          <stringProp name="dataSource">kb</stringProp>
+          <stringProp name="query"></stringProp>
+          <stringProp name="queryType">Commit</stringProp>
+          <stringProp name="queryTimeout">0</stringProp>
+          <stringProp name="resultSetHandler">Store as String</stringProp>
+          <stringProp name="variableNames"></stringProp>
+          <stringProp name="resultVariable"></stringProp>
+          <boolProp name="autocommit">false</boolProp>
+        </JDBCSampler>
+        <hashTree/>
+      </hashTree>
       <ThreadGroup guiclass="ThreadGroupGui" testclass="ThreadGroup" testname="Thread Group" enabled="true">
         <stringProp name="ThreadGroup.on_sample_error">continue</stringProp>
         <elementProp name="ThreadGroup.main_controller" elementType="LoopController" guiclass="LoopControlPanel" testclass="LoopController" testname="Loop Controller" enabled="true">
@@ -68,7 +201,8 @@
         <boolProp name="ThreadGroup.same_user_on_next_iteration">true</boolProp>
       </ThreadGroup>
       <hashTree>
-        <!-- 第 1 步：业务写入。换成你自己的 SQL；REQ_ID 每个请求生成一次。 -->
+        <!-- 第 1 步：业务写入。换成你自己的 SQL 时，①②③ 三处要一起改：
+             ① 这里的 INSERT；② track write 的 table_name；③ track write 的 row_data。 -->
         <JDBCSampler guiclass="TestBeanGUI" testclass="JDBCSampler" testname="business INSERT" enabled="true">
           <stringProp name="dataSource">kb</stringProp>
           <stringProp name="query">INSERT INTO public.jmeter_probe (id, v) VALUES ('${REQ_ID}', ${VAL})</stringProp>
@@ -92,7 +226,7 @@
         <!-- 第 2 步：追踪写入。row_data 必须与第 1 步实际写入的值一致。 -->
         <JDBCSampler guiclass="TestBeanGUI" testclass="JDBCSampler" testname="track write" enabled="true">
           <stringProp name="dataSource">kb</stringProp>
-          <stringProp name="query">SELECT public.sp_track_write('${__P(BATCH,jmeter_test)}', 'INSERT', 'jmeter_probe', '{"id": "${REQ_ID}"}', '{"id": "${REQ_ID}", "v": ${VAL}}', '${REQ_ID}', '${REQ_ID}')</stringProp>
+          <stringProp name="query">SELECT public.sp_track_write('${BATCH}', 'INSERT', 'jmeter_probe', '{&quot;id&quot;: &quot;${REQ_ID}&quot;}', '{&quot;id&quot;: &quot;${REQ_ID}&quot;, &quot;v&quot;: ${VAL}}', '${REQ_ID}', '${REQ_ID}')</stringProp>
           <stringProp name="queryType">Select Statement</stringProp>
           <stringProp name="queryTimeout">0</stringProp>
           <stringProp name="resultSetHandler">Store as String</stringProp>
@@ -114,6 +248,82 @@
         </JDBCSampler>
         <hashTree/>
       </hashTree>
+      <!-- 排错用：只看失败响应，避免大压力下把响应体全存内存。正式压测建议禁用。 -->
+      <ResultCollector guiclass="ViewResultsFullVisualizer" testclass="ResultCollector" testname="查看结果树" enabled="true">
+        <boolProp name="ResultCollector.error_logging">false</boolProp>
+        <objProp>
+          <name>saveConfig</name>
+          <value class="SampleSaveConfiguration">
+            <time>true</time>
+            <latency>true</latency>
+            <timestamp>true</timestamp>
+            <success>true</success>
+            <label>true</label>
+            <code>true</code>
+            <message>true</message>
+            <threadName>true</threadName>
+            <dataType>true</dataType>
+            <encoding>false</encoding>
+            <assertions>true</assertions>
+            <subresults>false</subresults>
+            <responseData>false</responseData>
+            <samplerData>false</samplerData>
+            <xml>false</xml>
+            <fieldNames>true</fieldNames>
+            <responseHeaders>false</responseHeaders>
+            <requestHeaders>false</requestHeaders>
+            <responseDataOnError>true</responseDataOnError>
+            <saveAssertionResultsFailureMessage>true</saveAssertionResultsFailureMessage>
+            <assertionsResultsToSave>0</assertionsResultsToSave>
+            <bytes>true</bytes>
+            <sentBytes>true</sentBytes>
+            <url>true</url>
+            <threadCounts>true</threadCounts>
+            <idleTime>true</idleTime>
+            <connectTime>true</connectTime>
+          </value>
+        </objProp>
+        <stringProp name="filename"></stringProp>
+      </ResultCollector>
+      <hashTree/>
+      <ResultCollector guiclass="StatVisualizer" testclass="ResultCollector" testname="聚合报告" enabled="true">
+        <boolProp name="ResultCollector.error_logging">false</boolProp>
+        <objProp>
+          <name>saveConfig</name>
+          <value class="SampleSaveConfiguration">
+            <time>true</time>
+            <latency>true</latency>
+            <timestamp>true</timestamp>
+            <success>true</success>
+            <label>true</label>
+            <code>true</code>
+            <message>true</message>
+            <threadName>true</threadName>
+            <dataType>true</dataType>
+            <encoding>false</encoding>
+            <assertions>true</assertions>
+            <subresults>false</subresults>
+            <responseData>false</responseData>
+            <samplerData>false</samplerData>
+            <xml>false</xml>
+            <fieldNames>true</fieldNames>
+            <responseHeaders>false</responseHeaders>
+            <requestHeaders>false</requestHeaders>
+            <responseDataOnError>false</responseDataOnError>
+            <saveAssertionResultsFailureMessage>true</saveAssertionResultsFailureMessage>
+            <assertionsResultsToSave>0</assertionsResultsToSave>
+            <bytes>true</bytes>
+            <sentBytes>true</sentBytes>
+            <url>true</url>
+            <threadCounts>true</threadCounts>
+            <idleTime>true</idleTime>
+            <connectTime>true</connectTime>
+          </value>
+        </objProp>
+        <stringProp name="filename"></stringProp>
+        <boolProp name="ResultCollector.success_only_logging">true</boolProp>
+      </ResultCollector>
+      <hashTree/>
     </hashTree>
   </hashTree>
 </jmeterTestPlan>

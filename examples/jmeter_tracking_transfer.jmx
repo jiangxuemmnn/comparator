@@ -1,0 +1,240 @@
+<?xml version="1.0" encoding="UTF-8"?>
+<!--
+  KingbaseES_ha_转账 改造版：调用带追踪的存储过程 trans_tracked。
+
+  trans_tracked 内部先执行 trans，再在同一个事务里为转出/转入两个账户
+  调用 sp_track_write。history 的 id 由 SYS_GUID() 生成，调用方拿不到，
+  因此本样例只追踪 account 两张账户行；需要追踪 history 时改 trans 返回 id。
+
+  建表/过程语句见 examples/jmeter_tracking.sql。
+-->
+<jmeterTestPlan version="1.2" properties="5.0" jmeter="5.5">
+  <hashTree>
+    <TestPlan guiclass="TestPlanGui" testclass="TestPlan" testname="Kingbase transfer same-transaction tracking" enabled="true">
+      <stringProp name="TestPlan.comments">转账过程内部完成业务写入与账户追踪，最后统一提交</stringProp>
+      <boolProp name="TestPlan.functional_mode">false</boolProp>
+      <boolProp name="TestPlan.tearDown_on_shutdown">true</boolProp>
+      <boolProp name="TestPlan.serialize_threadgroups">false</boolProp>
+      <elementProp name="TestPlan.user_defined_variables" elementType="Arguments" guiclass="ArgumentsPanel" testclass="Arguments" testname="用户定义的变量" enabled="true">
+        <collectionProp name="Arguments.arguments">
+          <elementProp name="KB_HOST" elementType="Argument">
+            <stringProp name="Argument.name">KB_HOST</stringProp>
+            <stringProp name="Argument.value">${__P(KB_HOST,10.217.0.104)}</stringProp>
+            <stringProp name="Argument.metadata">=</stringProp>
+          </elementProp>
+          <elementProp name="KB_PORT" elementType="Argument">
+            <stringProp name="Argument.name">KB_PORT</stringProp>
+            <stringProp name="Argument.value">${__P(KB_PORT,53261)}</stringProp>
+            <stringProp name="Argument.metadata">=</stringProp>
+          </elementProp>
+          <elementProp name="KB_DBNAME" elementType="Argument">
+            <stringProp name="Argument.name">KB_DBNAME</stringProp>
+            <stringProp name="Argument.value">${__P(KB_DBNAME,kingbase)}</stringProp>
+            <stringProp name="Argument.metadata">=</stringProp>
+          </elementProp>
+          <elementProp name="KB_USER" elementType="Argument">
+            <stringProp name="Argument.name">KB_USER</stringProp>
+            <stringProp name="Argument.value">${__P(KB_USER,system)}</stringProp>
+            <stringProp name="Argument.metadata">=</stringProp>
+          </elementProp>
+          <elementProp name="KB_PASSWORD" elementType="Argument">
+            <stringProp name="Argument.name">KB_PASSWORD</stringProp>
+            <stringProp name="Argument.value">${__P(KB_PASSWORD,12345678ab)}</stringProp>
+            <stringProp name="Argument.metadata">=</stringProp>
+          </elementProp>
+          <elementProp name="BATCH" elementType="Argument">
+            <stringProp name="Argument.name">BATCH</stringProp>
+            <stringProp name="Argument.value">${__P(BATCH,jmeter_test)}</stringProp>
+            <stringProp name="Argument.metadata">=</stringProp>
+          </elementProp>
+        </collectionProp>
+      </elementProp>
+      <stringProp name="TestPlan.user_define_classpath" />
+    </TestPlan>
+    <hashTree>
+      <JDBCDataSource guiclass="TestBeanGUI" testclass="JDBCDataSource" testname="Connection · url 模式（默认启用）" enabled="true">
+        <stringProp name="dataSource">kb</stringProp>
+        <stringProp name="dbUrl">jdbc:kingbase8://10.217.0.104:53261/kingbase</stringProp>
+        <stringProp name="driver">com.kingbase8.Driver</stringProp>
+        <stringProp name="username">system</stringProp>
+        <stringProp name="password">12345678ab</stringProp>
+        <boolProp name="autocommit">false</boolProp>
+        <boolProp name="keepAlive">true</boolProp>
+        <boolProp name="preinit">false</boolProp>
+        <stringProp name="poolMax">10</stringProp>
+        <stringProp name="connectionAge">0</stringProp>
+        <stringProp name="trimInterval">60000</stringProp>
+        <stringProp name="timeout">10000</stringProp>
+        <stringProp name="transactionIsolation">DEFAULT</stringProp>
+        <stringProp name="checkQuery" />
+        <stringProp name="connectionProperties" />
+        <stringProp name="initQuery" />
+        <stringProp name="poolPreparedStatements" />
+      </JDBCDataSource>
+      <hashTree />
+      <ThreadGroup guiclass="ThreadGroupGui" testclass="ThreadGroup" testname="transfer" enabled="true">
+        <stringProp name="ThreadGroup.on_sample_error">continue</stringProp>
+        <elementProp name="ThreadGroup.main_controller" elementType="LoopController" guiclass="LoopControlPanel" testclass="LoopController" testname="Loop Controller" enabled="true">
+          <boolProp name="LoopController.continue_forever">false</boolProp>
+          <intProp name="LoopController.loops">-1</intProp>
+        </elementProp>
+        <stringProp name="ThreadGroup.num_threads">10</stringProp>
+        <stringProp name="ThreadGroup.ramp_time">1</stringProp>
+        <boolProp name="ThreadGroup.scheduler">false</boolProp>
+        <stringProp name="ThreadGroup.duration">0</stringProp>
+        <stringProp name="ThreadGroup.delay">0</stringProp>
+        <boolProp name="ThreadGroup.same_user_on_next_iteration">true</boolProp>
+      </ThreadGroup>
+      <hashTree>
+        <JDBCSampler guiclass="TestBeanGUI" testclass="JDBCSampler" testname="business + tracking" enabled="true">
+          <stringProp name="dataSource">kb</stringProp>
+          <stringProp name="query">call public.trans_tracked(
+    ${__Random(1,10000,a)},
+    ${__Random(1,10000,b)},
+    ${__javaScript(parseFloat(1+Math.random()*9999).toFixed(2),c)},
+    '${BATCH}', '${TXN_ID}', '${REQ_ID}');</stringProp>
+          <stringProp name="queryType">Callable Statement</stringProp>
+          <stringProp name="queryTimeout">0</stringProp>
+          <stringProp name="resultSetHandler">Store as String</stringProp>
+          <stringProp name="variableNames" />
+          <stringProp name="resultVariable" />
+          <boolProp name="autocommit">false</boolProp>
+          <stringProp name="queryArguments" />
+          <stringProp name="queryArgumentsTypes" />
+          <stringProp name="resultSetMaxRows" />
+        </JDBCSampler>
+        <hashTree>
+          <JSR223PreProcessor guiclass="TestBeanGUI" testclass="JSR223PreProcessor" testname="生成 REQ_ID / TXN_ID" enabled="true">
+            <stringProp name="scriptLanguage">groovy</stringProp>
+            <stringProp name="script">vars.put('REQ_ID', java.util.UUID.randomUUID().toString())
+vars.put('TXN_ID', vars.get('REQ_ID'))
+</stringProp>
+            <stringProp name="parameters" />
+            <stringProp name="filename" />
+            <stringProp name="cacheKey">true</stringProp>
+          </JSR223PreProcessor>
+          <hashTree />
+          <ConstantTimer guiclass="ConstantTimerGui" testclass="ConstantTimer" testname="Constant Timer" enabled="true">
+            <stringProp name="ConstantTimer.delay">300</stringProp>
+          </ConstantTimer>
+          <hashTree />
+        </hashTree>
+        <IfController guiclass="IfControllerPanel" testclass="IfController" testname="业务成功才 commit" enabled="true">
+          <stringProp name="IfController.condition">${JMeterThread.last_sample_ok}</stringProp>
+          <boolProp name="IfController.evaluateAll">false</boolProp>
+        </IfController>
+        <hashTree>
+          <JDBCSampler guiclass="TestBeanGUI" testclass="JDBCSampler" testname="commit" enabled="true">
+            <stringProp name="dataSource">kb</stringProp>
+            <stringProp name="query" />
+            <stringProp name="queryType">Commit</stringProp>
+            <stringProp name="queryTimeout">0</stringProp>
+            <stringProp name="resultSetHandler">Store as String</stringProp>
+            <stringProp name="variableNames" />
+            <stringProp name="resultVariable" />
+            <boolProp name="autocommit">false</boolProp>
+            <stringProp name="queryArguments" />
+            <stringProp name="queryArgumentsTypes" />
+            <stringProp name="resultSetMaxRows" />
+          </JDBCSampler>
+          <hashTree />
+        </hashTree>
+        <IfController guiclass="IfControllerPanel" testclass="IfController" testname="业务失败才 rollback" enabled="true">
+          <stringProp name="IfController.condition">${JMeterThread.last_sample_ok}==false</stringProp>
+          <boolProp name="IfController.evaluateAll">false</boolProp>
+        </IfController>
+        <hashTree>
+          <JDBCSampler guiclass="TestBeanGUI" testclass="JDBCSampler" testname="rollback" enabled="true">
+            <stringProp name="dataSource">kb</stringProp>
+            <stringProp name="query" />
+            <stringProp name="queryType">Rollback</stringProp>
+            <stringProp name="queryTimeout">0</stringProp>
+            <stringProp name="resultSetHandler">Store as String</stringProp>
+            <stringProp name="variableNames" />
+            <stringProp name="resultVariable" />
+            <boolProp name="autocommit">false</boolProp>
+            <stringProp name="queryArguments" />
+            <stringProp name="queryArgumentsTypes" />
+            <stringProp name="resultSetMaxRows" />
+          </JDBCSampler>
+          <hashTree />
+        </hashTree>
+      </hashTree>
+      <ResultCollector guiclass="ViewResultsFullVisualizer" testclass="ResultCollector" testname="查看结果树" enabled="true">
+        <boolProp name="ResultCollector.error_logging">false</boolProp>
+        <objProp>
+          <name>saveConfig</name>
+          <value class="SampleSaveConfiguration">
+            <time>true</time>
+            <latency>true</latency>
+            <timestamp>true</timestamp>
+            <success>true</success>
+            <label>true</label>
+            <code>true</code>
+            <message>true</message>
+            <threadName>true</threadName>
+            <dataType>true</dataType>
+            <encoding>false</encoding>
+            <assertions>true</assertions>
+            <subresults>false</subresults>
+            <responseData>false</responseData>
+            <samplerData>false</samplerData>
+            <xml>false</xml>
+            <fieldNames>true</fieldNames>
+            <responseHeaders>false</responseHeaders>
+            <requestHeaders>false</requestHeaders>
+            <responseDataOnError>true</responseDataOnError>
+            <saveAssertionResultsFailureMessage>true</saveAssertionResultsFailureMessage>
+            <assertionsResultsToSave>0</assertionsResultsToSave>
+            <bytes>true</bytes>
+            <sentBytes>true</sentBytes>
+            <url>true</url>
+            <threadCounts>true</threadCounts>
+            <idleTime>true</idleTime>
+            <connectTime>true</connectTime>
+          </value>
+        </objProp>
+        <stringProp name="filename" />
+      </ResultCollector>
+      <hashTree />
+      <ResultCollector guiclass="StatVisualizer" testclass="ResultCollector" testname="聚合报告" enabled="true">
+        <boolProp name="ResultCollector.error_logging">false</boolProp>
+        <objProp>
+          <name>saveConfig</name>
+          <value class="SampleSaveConfiguration">
+            <time>true</time>
+            <latency>true</latency>
+            <timestamp>true</timestamp>
+            <success>true</success>
+            <label>true</label>
+            <code>true</code>
+            <message>true</message>
+            <threadName>true</threadName>
+            <dataType>true</dataType>
+            <encoding>false</encoding>
+            <assertions>true</assertions>
+            <subresults>false</subresults>
+            <responseData>false</responseData>
+            <samplerData>false</samplerData>
+            <xml>false</xml>
+            <fieldNames>true</fieldNames>
+            <responseHeaders>false</responseHeaders>
+            <requestHeaders>false</requestHeaders>
+            <responseDataOnError>false</responseDataOnError>
+            <saveAssertionResultsFailureMessage>true</saveAssertionResultsFailureMessage>
+            <assertionsResultsToSave>0</assertionsResultsToSave>
+            <bytes>true</bytes>
+            <sentBytes>true</sentBytes>
+            <url>true</url>
+            <threadCounts>true</threadCounts>
+            <idleTime>true</idleTime>
+            <connectTime>true</connectTime>
+          </value>
+        </objProp>
+        <stringProp name="filename" />
+        <boolProp name="ResultCollector.success_only_logging">true</boolProp>
+      </ResultCollector>
+      <hashTree />
+    </hashTree>
+  </hashTree>
+</jmeterTestPlan>

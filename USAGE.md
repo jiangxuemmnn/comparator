@@ -94,7 +94,7 @@ python cli.py -c config.yaml node-compare --nodes node1,node2
 逐对比则是 N×(N-1) 次）。
 
 ```bash
-# 两两对比（传统用法，输出为两列）
+# 两两对比（传统用法，输出为逐表状态）
 python cli.py -c config.yaml node-compare -a node1 -b node2
 
 # 任意多节点矩阵对比（N 个节点只扫描 N 次，而不是 N*(N-1) 次）
@@ -373,6 +373,59 @@ Thread Group
 但这只能在 JDBC `autocommit=true` 下工作：该模式的 Kingbase JDBC 驱动在
 `autocommit=false` 时同样会发送裸 `BEGIN`，被服务端拒绝。因此**业务写入与追踪记录无法放在同一事务内**，
 只能分事务提交，故障窗口重新出现，不能用于严格的撕裂事务判定。
+
+### 4.2.1 换成自己的业务表：只需要四件事
+
+示例里的 `jmeter_probe` 只是演示表，不需要照搬。把自己的业务接进来，核心是给每次写操作补一条追踪记录，填清楚这四个值：
+
+| 参数 | 填什么 | 例子 |
+|---|---|---|
+| `p_table_name` | 业务表名 | `'tab1'` |
+| `p_pk_values` | 能唯一定位一行的列和值，JSON；不要求是声明的 PRIMARY KEY，唯一即可 | `'{"id": ${NUM}}'` |
+| `p_row_data` | 业务实际写入的整行值，JSON；不想校验列值就传 `NULL` | `'{"id": ${NUM}, "name": "${NAME}", "age": 18, "c": "${TS}"}'` |
+| `p_operation` | `INSERT` / `UPDATE` / `DELETE` | `'INSERT'` |
+
+另外三个参数是批次和关联标识：`p_batch_id` 一轮测试一个值；`p_txn_id` 同一业务事务填同一个值；`p_request_id` 一个请求一个唯一值。
+
+**优先把业务 SQL 和追踪写入放进同一个 JDBC Request。** 4.2 的三 Sampler 写法在单线程、连接池很小时通常可行，但 JMeter 连接池不严格保证跨 Sampler 拿到同一条物理连接；高并发下可能只提交了追踪记录、业务写入却回滚。一个 Sampler 里同时执行两条 SQL 最稳：
+
+```sql
+insert into public.tab1 values(${NUM}, '${NAME}', 18, '${TS}');
+insert into public._app_db_tracking
+    (batch_id, txn_id, request_id, operation, table_name, pk_values, row_data)
+values
+    ('${BATCH}', '${TXN_ID}', '${REQ_ID}', 'INSERT', 'tab1',
+     '{"id": ${NUM}}',
+     '{"id": ${NUM}, "name": "${NAME}", "age": 18, "c": "${TS}"}');
+```
+
+如果主键是数据库生成的（例如 `serial`），用 `INSERT ... RETURNING` 加 CTE，把“业务写入 + 追踪写入”合成一条 SQL：
+
+```sql
+WITH ins AS (
+    INSERT INTO public.test_cluster(ctime) VALUES (now()) RETURNING id
+)
+INSERT INTO public._app_db_tracking
+    (batch_id, txn_id, request_id, operation, table_name, pk_values, row_data)
+SELECT '${BATCH}', '${TXN_ID}', '${REQ_ID}', 'INSERT', 'test_cluster',
+       jsonb_build_object('id', id), NULL
+FROM ins;
+```
+
+这里 `row_data` 传 `NULL`，表示只校验“这行在不在”，不校验 `ctime` 等难以复现的列值。
+
+如果业务是一个存储过程（例如转账），推荐在过程内部、业务写完之后调用 `sp_track_write`，再让 JMeter 调这个带追踪的过程；不要在过程外面再用一个 Sampler 补追踪。示例见 `examples/jmeter_tracking_transfer.jmx` 和 `examples/jmeter_tracking.sql` 里的 `trans_tracked`。
+
+可直接参考的样例：
+
+| 文件 | 场景 |
+|---|---|
+| `examples/jmeter_tracking.jmx` | 单表 `jmeter_probe`，最小模板 |
+| `examples/jmeter_tracking_tab1_5.jmx` | 一轮写 `tab1~tab5` 五张表，每表一条追踪 |
+| `examples/jmeter_tracking_ha67.jmx` | `serial` 主键 + `INSERT ... RETURNING` + CTE |
+| `examples/jmeter_tracking_transfer.jmx` | 存储过程转账，过程内追踪两个账户 |
+
+示例业务表的建表语句统一放在 `examples/jmeter_tracking.sql`。示例里的 `jmeter_probe` 在 `examples/jmeter_tracking.jmx` 的 `prepare（建探针表，默认禁用）` 线程组里也有一份，但默认不执行；第一次使用请先建表。
 
 ### 4.3 使用步骤
 
